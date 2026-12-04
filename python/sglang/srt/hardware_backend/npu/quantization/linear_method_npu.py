@@ -315,27 +315,40 @@ def npu_w8a8_mxfp8_linear(
     """Block-FP8 linear on Ascend 950, used as the ``w8a8_block_fp8_linear``
     backend on NPU (see ``fp8_utils._dispatch_auto_backend``).
 
-    The loading path requantizes block-FP8 weights into the Ascend 950 MXFP8 layout;
-    activations are quantized per call. ``block_size`` is retained for the shared
-    block-FP8 backend interface and ``input_scale`` is unused because activation
-    scales are always dynamic here.
+    The loading path requantizes block-FP8 weights into the Ascend 950 MXFP8 layout.
+    When ``input_scale`` is provided the activation is already MXFP8-quantized (by
+    the fused RMSNorm+MX quant kernel) and is used as-is; otherwise activations are
+    quantized per call. ``block_size`` is retained for the shared block-FP8 backend
+    interface.
     """
     if weight.dtype != torch.float8_e4m3fn:
         raise ValueError(
             f"npu_w8a8_mxfp8_linear expects float8_e4m3fn weights, got {weight.dtype}"
         )
 
-    original_dtype = input.dtype
-    if original_dtype not in (torch.float16, torch.bfloat16):
-        input = input.to(torch.bfloat16)
-        original_dtype = torch.bfloat16
-
     orig_shape = input.shape
     input_2d = input.view(-1, orig_shape[-1]).contiguous()
 
-    x_fp8, x_scale = torch.ops.npu.npu_dynamic_mx_quant(
-        input_2d, dst_type=torch.float8_e4m3fn
-    )
+    if input_scale is not None:
+        # Pre-quantized activation pair from the fused norm kernel.
+        x_fp8 = input_2d
+        x_scale = input_scale
+        if x_scale.dtype == torch.uint8:
+            x_scale = x_scale.view(_get_float8_e8m0fnu_dtype())
+        x_scale = x_scale.reshape(
+            input_2d.shape[0], input_2d.shape[1] // (2 * MXFP8_BLOCK_SIZE), 2
+        ).contiguous()
+        original_dtype = torch.bfloat16
+    else:
+        original_dtype = input.dtype
+        if original_dtype not in (torch.float16, torch.bfloat16):
+            input = input.to(torch.bfloat16)
+            original_dtype = torch.bfloat16
+            input_2d = input.view(-1, orig_shape[-1]).contiguous()
+
+        x_fp8, x_scale = torch.ops.npu.npu_dynamic_mx_quant(
+            input_2d, dst_type=torch.float8_e4m3fn
+        )
     e8m0_dtype = _get_float8_e8m0fnu_dtype()
     quant_bias = (
         bias.to(torch.float32)
