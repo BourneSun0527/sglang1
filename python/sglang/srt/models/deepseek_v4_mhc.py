@@ -568,8 +568,27 @@ def _npu_combine_premix(
         # one-hot (stream 0 on its own).
         apply_pre = x.new_zeros((x.shape[0], cfg.mult), dtype=torch.float32)
         apply_pre[:, 0] = 1.0
-    premix = resolve_premix(os.environ.get("SGLANG_MHC_IMPL"))
-    y, post_mix, comb, pre = premix(hc, x, apply_pre)
+    impl = envs.SGLANG_OPT_MHC_PRE_IMPL.get()
+    if impl == "sglang":
+        premix = resolve_premix(os.environ.get("SGLANG_MHC_IMPL"))
+        y, post_mix, comb, pre = premix(hc, x, apply_pre)
+    elif impl == "deepinfer":
+        from sglang.kernels.ops.layernorm.mhc_deepinfer import mhc_pre_deepinfer
+
+        y, post_mix, comb, pre = mhc_pre_deepinfer(
+            x,
+            hc.fn,
+            hc.scale,
+            hc.base,
+            cfg.mult,
+            cfg.sinkhorn_iters,
+            cfg.eps,
+            cfg.rms_eps,
+            pre_mix=apply_pre,
+            return_pre=True,
+        )
+    else:
+        raise ValueError(f"Unsupported SGLANG_OPT_MHC_PRE_IMPL: {impl!r}")
     state.stats = (pre, post_mix, comb)
     return hc.norm(y)
 

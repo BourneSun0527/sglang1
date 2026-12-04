@@ -2205,6 +2205,10 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_PRE = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
+    # NPU mHC pre implementation: "sglang" (the fused CANN kernel, default) or
+    # "deepinfer" (DeepInfer's four-kernel decomposition, see
+    # kernels/ops/layernorm/mhc_deepinfer.py). No silent fallback when set.
+    SGLANG_OPT_MHC_PRE_IMPL = EnvStr("sglang")
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)
     SGLANG_OPT_FUSE_MHC_POST_PRE = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_INDEXER = EnvBool(False)
