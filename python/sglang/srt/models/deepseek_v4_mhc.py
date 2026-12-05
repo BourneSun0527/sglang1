@@ -551,6 +551,7 @@ def _npu_combine_premix(
     state: HcState,
     x: torch.Tensor,
     apply_pre: Optional[torch.Tensor],
+    quantized: Optional[list] = None,
 ) -> torch.Tensor:
     """Fold the previous pre-mix and cache the current triplet in one NPU call."""
     cfg = hc.cfg
@@ -590,6 +591,28 @@ def _npu_combine_premix(
     else:
         raise ValueError(f"Unsupported SGLANG_OPT_MHC_PRE_IMPL: {impl!r}")
     state.stats = (pre, post_mix, comb)
+    if (
+        quantized is not None
+        and envs.SGLANG_NPU_FUSED_RMSNORM_MX_QUANT.get()
+        and y.dim() == 2
+        and y.dtype == torch.bfloat16
+        and 0 < y.shape[0] <= 64
+        and y.shape[-1] % 32 == 0
+        and not getattr(hc.norm, "cast_x_before_out_mul", False)
+        and getattr(hc.norm, "variance_size_override", None) is None
+        and hc.norm.weight.dtype == torch.bfloat16
+        and hc.norm.weight.is_contiguous()
+        and y.shape[-1] == hc.norm.weight.shape[0]
+    ):
+        from sglang.kernels.ops.layernorm.rmsnorm_mx_quant_npu import (
+            rmsnorm_mx_quant_npu,
+        )
+
+        normed, q, sf = rmsnorm_mx_quant_npu(
+            y, hc.norm.weight, hc.norm.variance_epsilon
+        )
+        quantized.append((q, sf))
+        return normed
     return hc.norm(y)
 
 
@@ -602,7 +625,7 @@ def _combine(
     cfg, norm = hc.cfg, hc.norm
     x, apply_pre = state.residual, state.pre
     if _is_npu and cfg.pre_from_prev:
-        return _npu_combine_premix(hc, state, x, apply_pre)
+        return _npu_combine_premix(hc, state, x, apply_pre, quantized)
     from sglang.kernels.ops.layernorm.mhc import mhc_combine
 
     quantize = quantized is not None

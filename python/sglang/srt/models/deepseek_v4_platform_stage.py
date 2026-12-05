@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     can_fuse_all_reduce,
@@ -39,7 +40,7 @@ from sglang.srt.models.deepseek_common.moe_transport import (
 from sglang.srt.models.deepseek_v2 import MoEOutput
 from sglang.srt.models.deepseek_v4_mhc import MHC_POST_MULT_VALUE, AttnOutput
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -154,7 +155,15 @@ class NonCudaDecoderMixin:
         def run_attn_hc(state: mhc.HcState) -> mhc.HcState:
             assert self.attn_hc is not None
             residual = state.residual
-            quantized = [] if self.self_attn.accepts_mxfp8_swizzled_input() else None
+            quantized = (
+                []
+                if self.self_attn.accepts_mxfp8_swizzled_input()
+                or (
+                    is_npu()
+                    and envs.SGLANG_NPU_FUSED_RMSNORM_MX_QUANT.get()
+                )
+                else None
+            )
             mhc.fork_stats_stream(stats_stream)
             x = mhc.combine(self.attn_hc, state, quantized)
             precomputed = state.stats

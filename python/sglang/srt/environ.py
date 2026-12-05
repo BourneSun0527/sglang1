@@ -2201,6 +2201,8 @@ class Envs:
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
+    # Fuse the MLA q_a_layernorm with the MXFP8 input quant of q_b_proj on NPU.
+    SGLANG_NPU_FUSED_RMSNORM_MX_QUANT = EnvBool(False)
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_PRE = EnvBool(True)
