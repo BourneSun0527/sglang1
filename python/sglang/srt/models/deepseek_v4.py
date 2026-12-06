@@ -204,6 +204,7 @@ from sglang.srt.models.deepseek_v4_platform_stage import (
 from sglang.srt.models.deepseek_v4_replay_tail import (
     DecoderReplayTail,
     bcg_tail_kv_store,
+    bcg_tail_npu_kv_store,
     in_replay_tail_graph,
 )
 from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
@@ -310,6 +311,45 @@ def wo_a_fp8_gemm_enabled(quant_config: Optional[QuantizationConfig]) -> bool:
 
 _NPU_BF16_WO_A_GEMM = _is_npu and envs.SGLANG_OPT_NPU_BF16_WO_A_GEMM.get()
 _HC_PRENORM_DEEPGEMM_MIN_TOKENS = 1024
+# Row bound under which the prefill bounded-replay tail may use the decode-side
+# fused wo_a/wo_b projection: the tail block is a handful of 128-row requests.
+_V41F_TAIL_MAX_TOKENS = 512
+
+
+def _mxfp8_shared_input_quant(wq_a, wkv, x):
+    """Quantize ``x`` once for the wq_a/wkv pair, or return ``None``.
+
+    Both NPU projections read the same bf16 activation and each pays its own
+    DynamicMxQuant today. When both use the ModelSlim MXFP8 scheme (and neither
+    has a bias or an unaligned-TP padding), one ``npu_dynamic_mx_quant`` pair
+    feeds both matmuls, which is bit-identical to quantizing twice.
+    """
+    q_quant = getattr(wq_a, "quant_method", None)
+    kv_quant = getattr(wkv, "quant_method", None)
+    if (
+        q_quant is None
+        or kv_quant is None
+        or not hasattr(q_quant, "apply_pre_quantized")
+        or not hasattr(kv_quant, "apply_pre_quantized")
+        or getattr(wq_a, "bias", None) is not None
+        or getattr(wkv, "bias", None) is not None
+        or getattr(wq_a, "mxfp8_tp_padding", None)
+        or getattr(wkv, "mxfp8_tp_padding", None)
+        or x.dim() != 2
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or x.shape[0] == 0
+    ):
+        return None
+    qx, scale = torch.ops.npu.npu_dynamic_mx_quant(
+        x, dst_type=torch.float8_e4m3fn
+    )
+    return (qx, scale, x.shape)
+
+
+def _apply_pre_quantized(linear, shared_q):
+    qx, scale, shape = shared_q
+    return linear.quant_method.apply_pre_quantized(linear, qx, scale, shape)
 
 DEEPSEEK_V4_STACKED_PARAMS_MAPPING: List[Tuple[str, str, int]] = [
     ("gate_up_proj", "gate_proj", 0),
@@ -820,13 +860,26 @@ def deepseek_v4_attention_with_output(
         output.zero_()
         return
 
-    query = query[:real_num_tokens]
-    key_value = key_value[:real_num_tokens]
+    # A full bucket's row count equals every tensor's first dimension, and the
+    # slices below are then no-ops that still cost a dispatcher visit per layer
+    # (and a device Slice for the ones that reach a kernel). Only narrow when
+    # padding rows actually exist.
+    def _narrow(tensor: torch.Tensor) -> torch.Tensor:
+        return tensor if real_num_tokens >= tensor.shape[0] else tensor[:real_num_tokens]
+
+    query = _narrow(query)
+    key_value = _narrow(key_value)
 
     original_out_cache_loc = forward_batch.out_cache_loc
-    forward_batch.out_cache_loc = original_out_cache_loc[:real_num_tokens]
+    forward_batch.out_cache_loc = _narrow(original_out_cache_loc)
 
     attn_backend = get_attn_backend()
+    # NPU backends that can write into the caller's buffer take it directly:
+    # the tail's out buffer is graph-owned, so the copy below would be a pure
+    # TensorMove on every layer. Backends that ignore ``out`` return their own
+    # tensor and the copy still runs.
+    out_rows = _narrow(output)
+    out_kwargs = {"out": out_rows} if _is_npu else {}
     try:
         ret = attn_backend.forward(
             q=query,
@@ -837,16 +890,18 @@ def deepseek_v4_attention_with_output(
             compress_ratio=compress_ratio,
             attn_sink=attn_sink,
             save_kv_cache=save_kv_cache,
+            **out_kwargs,
         )
     finally:
         forward_batch.out_cache_loc = original_out_cache_loc
 
-    assert output[:real_num_tokens].numel() == ret.numel(), (
-        f"Output tensor element mismatch: {output[:real_num_tokens].numel()} != {ret.numel()}"
-    )
-
-    output[:real_num_tokens].view(ret.shape).copy_(ret)
-    output[real_num_tokens:].zero_()
+    if ret is not out_rows:
+        assert out_rows.numel() == ret.numel(), (
+            f"Output tensor element mismatch: {out_rows.numel()} != {ret.numel()}"
+        )
+        out_rows.view(ret.shape).copy_(ret)
+    if real_num_tokens < output.shape[0]:
+        output[real_num_tokens:].zero_()
     return
 
 
@@ -917,20 +972,62 @@ def deepseek_v4_low_ratio_sources(layer, x, q_lora, positions) -> None:
     real_num_tokens = forward_batch.global_num_token_non_padded_cpu
     if real_num_tokens == 0:
         return
+
+    def _narrow(tensor: torch.Tensor) -> torch.Tensor:
+        return (
+            tensor if real_num_tokens >= tensor.shape[0] else tensor[:real_num_tokens]
+        )
+
     get_attn_backend().forward_low_ratio_sources(
         layer=layer,
-        x=x[:real_num_tokens],
+        x=_narrow(x),
         q_lora=(
             _hip.live_rows(q_lora, real_num_tokens)
             if _is_hip
-            else q_lora[:real_num_tokens]
+            else _narrow(q_lora)
         ),
-        positions=positions[:real_num_tokens],
+        positions=_narrow(positions),
         forward_batch=forward_batch,
     )
 
 
 bcg_deepseek_v4_low_ratio_sources = eager_on_graph(deepseek_v4_low_ratio_sources)
+
+
+class _NPUTailAttentionInputs(NamedTuple):
+    swa_k: torch.Tensor
+    q_lora: torch.Tensor
+
+
+def _npu_tail_attention(
+    layer,
+    query,
+    swa_k,
+    x,
+    q_lora,
+    positions,
+    output,
+    attn_sink,
+    add_attn_output: Callable[..., None],
+) -> None:
+    # All three operations use the same live KV layout and Indexer output.
+    bcg_tail_npu_kv_store.run_eager(layer.layer_id, swa_k)
+    if layer.compress_ratio in (1, 2) and (
+        layer.compressor is not None or layer.indexer is not None
+    ):
+        deepseek_v4_low_ratio_sources(layer, x, q_lora, positions)
+    add_attn_output(
+        query,
+        query,
+        output,
+        layer.attn_mqa.layer_id,
+        layer.compress_ratio,
+        attn_sink,
+        save_kv_cache=False,
+    )
+
+
+bcg_dsv41_npu_tail_attention = eager_on_graph(_npu_tail_attention)
 
 
 def _low_ratio_sources_break(attn_backend, forward_batch) -> bool:
@@ -1790,6 +1887,12 @@ class MQALayer(MqaAttentionBase):
             return
         if not envs.SGLANG_NPU_V41F_QKV_LORA.get():
             return
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
+            use_dsv41_mqsmla_kv_layout,
+        )
+
+        if use_dsv41_mqsmla_kv_layout():
+            return
         if self.attn_tp_size != 1 or self.n_local_heads != 64:
             return
         if self.qk_rope_head_dim != 64 or self.head_dim != 512:
@@ -2448,18 +2551,25 @@ class MQALayer(MqaAttentionBase):
         current_stream = torch.npu.current_stream()
         stream_kv = self.alt_streams[0]
         stream_q = self.alt_streams[1]
-        stream_kv.wait_stream(current_stream)
-        stream_q.wait_stream(current_stream)
 
         x_linear = x_quant if x_quant is not None else x
         if (
             self.use_v41f_qkv_lora
+            and getattr(attn_backend, "use_dsv41_flashmla", False)
             and isinstance(x_linear, torch.Tensor)
             and x_linear.shape[0] > 0
         ):
+            # One fused, ordered call: do not fork the side streams here. A
+            # capture that returns right after a bare ``wait_stream`` leaves
+            # those sub streams with a wait as their last task, and
+            # ``aclrtStreamEndCapture`` rejects the graph ("the last task on
+            # the sub stream is not an event record").
             return self._forward_prepare_v41f_qkv_lora(
                 x_linear, positions, forward_batch, attn_backend, q_out
             )
+
+        stream_kv.wait_stream(current_stream)
+        stream_q.wait_stream(current_stream)
         qkv_a: Optional[torch.Tensor] = None
         qkv_a_ready = None
         if self.fuse_wqa_wkv:
@@ -2576,11 +2686,16 @@ class MQALayer(MqaAttentionBase):
                 )
 
         x_linear = x_quant if x_quant is not None else x
+        shared_q = None
         if self.fuse_wqa_wkv:
             qkv_a, _ = self.wqkv_a(x_linear)
             q_lora = qkv_a[..., : self.q_lora_rank]
         else:
-            q_lora, _ = self.wq_a(x_linear)
+            shared_q = _mxfp8_shared_input_quant(self.wq_a, self.wkv, x_linear)
+            if shared_q is not None:
+                q_lora = _apply_pre_quantized(self.wq_a, shared_q)
+            else:
+                q_lora, _ = self.wq_a(x_linear)
             qkv_a = None
 
         if self.use_fused_qk_norm_rope:
@@ -2604,7 +2719,11 @@ class MQALayer(MqaAttentionBase):
             kv = (
                 qkv_a[..., self.q_lora_rank :]
                 if qkv_a is not None
-                else self.wkv(x_linear)[0]
+                else (
+                    _apply_pre_quantized(self.wkv, shared_q)
+                    if shared_q is not None
+                    else self.wkv(x_linear)[0]
+                )
             )
 
             from sglang.kernels.ops.attention.fused_qk_norm_rope_store import (
@@ -2669,10 +2788,12 @@ class MQALayer(MqaAttentionBase):
         q_rope_out: Optional[torch.Tensor] = None,
         k_nope_out: Optional[torch.Tensor] = None,
         k_rope_out: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[_NPUTailAttentionInputs]]:
+        tail_attention = None
         x_linear = x_quant if x_quant is not None else x
         if (
             self.use_v41f_qkv_lora
+            and getattr(attn_backend, "use_dsv41_flashmla", False)
             and (
                 forward_batch.forward_mode.is_decode()
                 or forward_batch.forward_mode.is_target_verify()
@@ -2685,12 +2806,19 @@ class MQALayer(MqaAttentionBase):
                     x, positions, forward_batch, attn_backend, q_out
                 ),
                 None,
+                None,
             )
+
+        shared_q = None
         if self.fuse_wqa_wkv:
             qkv_a, _ = self.wqkv_a(x_linear)
             q_lora = qkv_a[..., : self.q_lora_rank]
         else:
-            q_lora, _ = self.wq_a(x_linear)
+            shared_q = _mxfp8_shared_input_quant(self.wq_a, self.wkv, x_linear)
+            if shared_q is not None:
+                q_lora = _apply_pre_quantized(self.wq_a, shared_q)
+            else:
+                q_lora, _ = self.wq_a(x_linear)
             qkv_a = None
 
         use_cp = is_cp_active(forward_batch)
@@ -2767,7 +2895,11 @@ class MQALayer(MqaAttentionBase):
             kv = (
                 qkv_a[..., self.q_lora_rank :]
                 if qkv_a is not None
-                else self.wkv(x_linear)[0]
+                else (
+                    _apply_pre_quantized(self.wkv, shared_q)
+                    if shared_q is not None
+                    else self.wkv(x_linear)[0]
+                )
             )
 
             token_to_kv_pool = get_token_to_kv_pool()
@@ -2913,11 +3045,17 @@ class MQALayer(MqaAttentionBase):
                     forward_batch,
                     torch.cuda.current_stream(),
                 )
-            attn_backend.store_cache(
-                layer_id=self.layer_id,
-                swa_k=kv_for_cache,
-                forward_batch=forward_batch,
-            )
+            if in_replay_tail_graph():
+                if self.is_dsv41 and not unified:
+                    tail_attention = _NPUTailAttentionInputs(kv_for_cache, q_lora)
+                else:
+                    bcg_tail_npu_kv_store(self.layer_id, kv_for_cache)
+            else:
+                attn_backend.store_cache(
+                    layer_id=self.layer_id,
+                    swa_k=kv_for_cache,
+                    forward_batch=forward_batch,
+                )
             kv = None
             if q_out is not None:
                 q_out.copy_(q)
@@ -2997,6 +3135,9 @@ class MQALayer(MqaAttentionBase):
 
         del qkv_a
 
+        if tail_attention is not None:
+            return q, kv, tail_attention
+
         if self.compress_ratio in (1, 2) and (
             self.compressor is not None or self.indexer is not None
         ):
@@ -3053,7 +3194,7 @@ class MQALayer(MqaAttentionBase):
                         self.compressor,
                     )
 
-        return q, kv
+        return q, kv, None
 
     def _forward_real_rows(
         self,
@@ -3245,12 +3386,14 @@ class MQALayer(MqaAttentionBase):
                 q_out = q_padded[:, tp_slice, :]
         attn_sink = self._local_attn_sink(kernel_num_heads)
 
+        tail_attention = None
         # The fused FlashMLA decode returns (fp8, sf) and skips the model-side
         # Q/O RoPE and output quant, but only when the fused WV+O projection
         # will consume that pair. Bind the decision before prepare so prepare,
         # attention and projection all agree on this call.
         self.attn_mqa._v41f_fused_flashmla_call = (
-            self._use_fused_flashmla_decode(forward_batch)
+            getattr(attn_backend, "use_dsv41_flashmla", False)
+            and self._use_fused_flashmla_decode(forward_batch)
             and not defer_all_reduce
         )
         # The fused kernel must rope with the same positions the model would
@@ -3300,7 +3443,7 @@ class MQALayer(MqaAttentionBase):
             )
             kv = None
         else:
-            q, kv = self._forward_prepare(
+            q, kv, tail_attention = self._forward_prepare(
                 x,
                 positions,
                 forward_batch,
@@ -3324,13 +3467,9 @@ class MQALayer(MqaAttentionBase):
             )
             return self._project_wo_b(o, defer_all_reduce)
 
-        # save_kv_cache = kv is not None selects who writes the ring. When kv is
-        # None the store was already fused into _forward_prepare* (decode) or
-        # done inline, so the backend skips its own store_cache; pass `q` as a
-        # sentinel for the `k is v` assert (attention won't read it once
-        # save_kv_cache=False). When kv is not None (target-verify, or DSA-CP),
-        # _forward_prepare* deliberately left the store off and the backend does
-        # its normal causally-indexed store from attn_k = kv.
+        # When kv is None the store is handled by the prepare path or the tail
+        # callback. Pass q as the k/v sentinel when the backend skips the store.
+        # Verify and DSA-CP can return kv for a backend-managed store.
         attn_k = kv if kv is not None else q
 
         # HIP: the attention kernel may apply the inverse RoPE itself; the else-branch below keeps it
@@ -3375,19 +3514,41 @@ class MQALayer(MqaAttentionBase):
         else:
             attn_q = q_padded if q_padded is not None else q
             save_kv_cache = False
-            if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
+            if tail_attention is not None:
+                o = attn_q.new_empty(
+                    (*attn_q.shape[:-1], self.attn_mqa.v_head_dim), dtype=x.dtype
+                )
+                run_tail_attention = (
+                    _npu_tail_attention
+                    if attn_backend.tail_attention_uses_fixed_metadata
+                    else bcg_dsv41_npu_tail_attention
+                )
+                run_tail_attention(
+                    self,
+                    attn_q,
+                    tail_attention.swa_k,
+                    x,
+                    tail_attention.q_lora,
+                    positions,
+                    o,
+                    attn_sink,
+                    deepseek_v4_attention_with_output,
+                )
+            elif (
+                forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph()
+            ):
                 o = attn_q.new_empty(
                     (*attn_q.shape[:-1], self.attn_mqa.v_head_dim),
                     # TRT-LLM returns BF16 even with FP8 queries.
                     dtype=x.dtype,
                 )
-                # NPU backends refresh capacity-sized metadata before each
-                # replay, so the attention can stay inside the captured
-                # segment.  Every other platform keeps ending the segment.
+                # Tail Indexer outputs are produced at eager breaks and read
+                # through live metadata. A captured reader would keep an old address.
                 attention_with_output = (
                     deepseek_v4_attention_with_output
                     if _is_npu
                     and attn_backend.use_captured_forward_metadata_for_breakable_cuda_graph
+                    and not in_replay_tail_graph()
                     else bcg_deepseek_v4_attention_with_output
                 )
                 attention_with_output(
@@ -3650,6 +3811,22 @@ class MQALayer(MqaAttentionBase):
                     forward_batch.forward_mode.is_target_verify()
                     and forward_batch.spec_algorithm is not None
                     and forward_batch.spec_algorithm.is_dspark()
+                )
+                # The bounded-replay tail runs prefill over decode-sized row
+                # blocks, so the fused kernel applies unchanged; the gate is the
+                # row count, not the forward mode, which stays EXTEND there.
+                or (
+                    (
+                        in_replay_tail_graph()
+                        or getattr(
+                            get_attn_backend().forward_metadata,
+                            "dsv41_win_floor",
+                            None,
+                        )
+                        is not None
+                    )
+                    and forward_batch.forward_mode.is_extend_without_speculative()
+                    and o.shape[0] <= _V41F_TAIL_MAX_TOKENS
                 )
             )
         ):
@@ -4784,6 +4961,22 @@ class DeepseekV4Model(nn.Module):
                 bcg_deepseek_v4_engram_hash_ids(self.engram_hasher, input_ids, hash_ids)
             else:
                 hash_ids = self.engram_hasher(input_ids, forward_batch)
+        if (
+            hash_ids is not None
+            and envs.SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH.get()
+            and not is_in_breakable_cuda_graph()
+        ):
+            # The Engram tables are read from host DRAM through the offload pool
+            # and the lookup only needs the hash ids, which are ready before
+            # layer 0. Start every Engram layer's gather on its own stream now;
+            # the layer's forward joins it before its wkv projection and the
+            # deferred result hides under the dense layers in between.
+            for engram_layer_id in self.engram_layout.layer_ids:
+                engram = self.layers[engram_layer_id].engram
+                if engram is not None:
+                    engram.prefetch(
+                        hash_ids[:, engram.layer_hash_index], forward_batch
+                    )
         tail = None
         if (
             self.late_layer_start is not None
@@ -4891,6 +5084,11 @@ class DeepseekV4Model(nn.Module):
                             tail, num_tokens=input_ids.shape[0]
                         )
                     ):
+                        block_rows = tail.token_indices.shape[0]
+                        if _is_npu:
+                            # The captured scatter consumes the whole bucket-sized
+                            # bridge; the live tail fills its prefix.
+                            block_rows = max(block_rows, input_ids.shape[0])
                         residual, pre, aux = (
                             self.decoder_replay_tail.run_in_prefill_graph(
                                 state=state,
@@ -4898,7 +5096,7 @@ class DeepseekV4Model(nn.Module):
                                 input_ids=input_ids,
                                 input_ids_global=input_ids_global,
                                 capture_dspark=capture_dspark,
-                                block_rows=tail.token_indices.shape[0],
+                                block_rows=block_rows,
                                 source_kv_layer_id=(
                                     self.late_layer_start
                                     if self.tail_writes_source_kv
@@ -5443,6 +5641,10 @@ class DeepseekV4Model(nn.Module):
             tail, forward_batch
         )
         num_tokens = input_ids.shape[0]
+        # The pre-norm copy is read only when hidden states are captured (see
+        # LogitsProcessor._get_hidden_states_to_store); every other request would
+        # pay a full-length [tokens, hc*hidden] allocation and copy for nothing.
+        capture_hidden = forward_batch.capture_hidden_mode.need_capture()
         if tail is not None and (not capture_dspark or cuda_cp_tail):
             # The logits processor indexes rows by the full extend layout.
             hidden_states = _scatter_tail_rows(
@@ -5451,12 +5653,15 @@ class DeepseekV4Model(nn.Module):
                 num_tokens=num_tokens,
                 zero=cuda_cp_tail,
             )
-            pre_hc_head = _scatter_tail_rows(
-                tail=tail,
-                rows=pre_hc_head,
-                num_tokens=num_tokens,
-                zero=cuda_cp_tail,
-            )
+            if capture_hidden:
+                pre_hc_head = _scatter_tail_rows(
+                    tail=tail,
+                    rows=pre_hc_head,
+                    num_tokens=num_tokens,
+                    zero=cuda_cp_tail,
+                )
+            else:
+                pre_hc_head = None
         if capture_dspark:
             return (hidden_states, pre_hc_head), _finalize_dspark_aux(
                 dspark_aux_hidden_states, tail, num_tokens, cuda_cp_tail
@@ -5893,7 +6098,8 @@ class DeepseekV4ForCausalLM(
                 n = tail.real_rows_count
                 input_ids = input_ids[:n]
                 hidden_states = hidden_states[:n]
-                pre_hc_head = pre_hc_head[:n]
+                if pre_hc_head is not None:
+                    pre_hc_head = pre_hc_head[:n]
                 token_indices = token_indices[:n]
                 if aux_hidden_states is not None:
                     aux_hidden_states = aux_hidden_states[:n]

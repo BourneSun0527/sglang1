@@ -57,7 +57,11 @@ def _candidate_ops():
         restore_candidate_indices_inplace,
     )
 
-    return candidate_block_max, get_candidate_compact_lens, restore_candidate_indices_inplace
+    return (
+        candidate_block_max,
+        get_candidate_compact_lens,
+        restore_candidate_indices_inplace,
+    )
 
 
 @functools.cache
@@ -283,7 +287,7 @@ def prefill_topk(
     topk = int(backend._dsv4_index_topk)
 
     q_packed, descale_q, weights = backend._dsv41_index_q(
-        layer, x, q_lora, pos, index_q_b=index_q_b
+        layer, x, q_lora, pos, index_q_b=index_q_b, forward_batch=forward_batch
     )
     q_fp4, q_sf = _q_pair(indexer, q_packed, descale_q, rows)
     # head_weights is native bf16, which is what the Ascend MQA logits kernels
@@ -406,9 +410,10 @@ def prefill_topk(
             restore(out[chunk], block_ids[chunk], block_size, request_starts[chunk])
 
     if published is not None:
-        published = (published[0], get_candidate_compact_lens(
-            published[0], compress_lens, block_size
-        ))
+        published = (
+            published[0],
+            get_candidate_compact_lens(published[0], compress_lens, block_size),
+        )
     return out, published
 
 
@@ -437,14 +442,12 @@ def decode_topk(
     topk = int(backend._dsv4_index_topk)
 
     q_packed, descale_q, weights = backend._dsv41_index_q(
-        layer, x, q_lora, pos, index_q_b=index_q_b
+        layer, x, q_lora, pos, index_q_b=index_q_b, forward_batch=forward_batch
     )
     q_fp4, q_sf = _q_pair(indexer, q_packed, descale_q, rows)
     # head_weights is native bf16, as the Ascend MQA logits kernels require.
 
-    klen, block_table, query_indices = _decode_meta(
-        backend, layer, forward_batch, rows
-    )
+    klen, block_table, query_indices = _decode_meta(backend, layer, forward_batch, rows)
     # Per-request tensors are already row-indexed when decode has one row per
     # request; verify (several rows per request) must expand them along
     # query_indices to satisfy the kernels' num_q_tokens == size(0) asserts.

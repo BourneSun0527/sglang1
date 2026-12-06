@@ -9,6 +9,7 @@ import torch
 from sglang.kernels.ops.moe.mega_gate import bf16_mega_gate
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.hardware_backend.npu.moe.deepgemm_prefill import has_deepgemm_mega_gate
 from sglang.srt.layers.moe.topk import (
     TopKConfig,
     _post_process_topk_ids,
@@ -21,6 +22,17 @@ from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 
 # Per-forward cache of the gate's row masks, installed by mega_gate_forward_scope.
 _ROW_MASKS_ATTR = "_mega_gate_row_masks"
+# Whether this forward runs under graph capture, sampled once per forward: the
+# driver query behind it shows up as an AscendCL call on every MoE layer.
+_ROW_MASKS_CAPTURING_ATTR = "_mega_gate_row_masks_capturing"
+
+
+def _stream_is_capturing() -> bool:
+    return (
+        torch.npu.is_current_stream_capturing()
+        if _is_npu
+        else torch.cuda.is_current_stream_capturing()
+    )
 
 
 class MegaGateRouting(NamedTuple):
@@ -38,6 +50,8 @@ def mega_gate_supported(moe) -> bool:
         or moe.num_fused_shared_experts
         or get_exec().deterministic.enable_deterministic_inference
     ):
+        return False
+    if _is_npu and not has_deepgemm_mega_gate():
         return False
     weight = moe.gate.weight
     num_experts, hidden = weight.shape
@@ -128,18 +142,31 @@ def mega_gate_forward_scope(forward_batch):
     if forward_batch is None or not envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get():
         yield
         return
+    sentinel = object()
+    prev_masks = getattr(forward_batch, _ROW_MASKS_ATTR, sentinel)
+    prev_capturing = getattr(forward_batch, _ROW_MASKS_CAPTURING_ATTR, sentinel)
     try:
         setattr(forward_batch, _ROW_MASKS_ATTR, {})
+        # One driver query per scope instead of one per MoE layer; nested scopes
+        # (e.g. decoder replay tail warmup vs capture) sample their own mode.
+        setattr(forward_batch, _ROW_MASKS_CAPTURING_ATTR, _stream_is_capturing())
     except (AttributeError, TypeError):
         yield
         return
     try:
         yield
     finally:
-        try:
-            delattr(forward_batch, _ROW_MASKS_ATTR)
-        except AttributeError:
-            pass
+        for attr, prev in (
+            (_ROW_MASKS_ATTR, prev_masks),
+            (_ROW_MASKS_CAPTURING_ATTR, prev_capturing),
+        ):
+            try:
+                if prev is sentinel:
+                    delattr(forward_batch, attr)
+                else:
+                    setattr(forward_batch, attr, prev)
+            except AttributeError:
+                pass
 
 
 def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_batch):
@@ -152,10 +179,10 @@ def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_bat
         # A graph captured inside a forward (decoder replay tail) builds its own
         # masks; ones from its eager warm-up runs would not be rebuilt on replay.
         isinstance(cache, dict)
-        and (
-            torch.npu.is_current_stream_capturing()
-            if _is_npu
-            else torch.cuda.is_current_stream_capturing()
+        and getattr(
+            forward_batch,
+            _ROW_MASKS_CAPTURING_ATTR,
+            None,
         ),
     )
     if isinstance(cache, dict):
@@ -180,7 +207,7 @@ def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_bat
 def ascend_ops_mega_moe_buffer(moe):
     """The AscendOps DeepGEMM MegaMoE SymmBuffer, if this layer will use it.
 
-    ``run_deepgemm_prefill`` copies the routing results into this buffer today.
+    The DeepGEMM MegaMoE adapter normally copies the routing results into this buffer.
     When it already exists (after the first forward), the gate can write the
     top-k ids/weights there directly and skip that copy.
     """

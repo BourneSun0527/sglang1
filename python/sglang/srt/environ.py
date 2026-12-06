@@ -1331,6 +1331,11 @@ class Envs:
     # two-step path.
     SGLANG_NPU_V41F_QKV_LORA = EnvBool(True)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
+    # Largest prefill chunk whose Engram gate may use the fused tile kernel; the
+    # kernel was validated on decode/verify shapes and tiles rows, so a prefill
+    # chunk up to this many tokens runs it too. Larger chunks keep the unfused
+    # reference path.
+    SGLANG_NPU_ENGRAM_GATE_FUSED_MAX_TOKENS = EnvInt(4096)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)
@@ -1726,6 +1731,7 @@ class Envs:
     # residency margin so every cluster can launch beside other streams.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
+    SGLANG_OPT_DEEPGEMM_DECODE_SHARED_EXPERT = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
 
     # ===================================================================
@@ -2150,6 +2156,20 @@ class Envs:
     # Prefill-graph shapes of at least this many tokens run the tail from the tail
     # graphs in a break (measured crossover 1536-2048 tokens on GB300 TP4).
     SGLANG_DSV4_DECODER_TAIL_GRAPH_MIN_PREFILL_TOKENS = EnvInt(2048)
+    SGLANG_OPT_DSV41_CAPTURE_TAIL_ATTENTION = EnvBool(False)
+    # Opt-in NPU port of the tail graphs: the CUDA path above is always on, while
+    # the NPU capture is still validated operator by operator, so it stays off
+    # unless asked for.  A failed capture disables it and falls back to eager.
+    SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_NPU = EnvBool(False)
+    # Capture V4.1 tail KV store, QLI/QSLI indexers and MQSMLA attention inside
+    # the eager NPU tail graph over fixed exact-window replay metadata (1 unbroken
+    # segment instead of 20 per-layer breaks). Set to 0 to keep attention at breaks.
+    SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_CAPTURE_ATTENTION = EnvBool(True)
+    # Keep the tail layers' side streams (MoE / attention overlap) inside the
+    # row-bucket graphs.  Off by default: a captured segment freezes every fork
+    # and join as graph events, and at 128 rows per layer the overlap cannot pay
+    # for the stream switch each break replays.  Set to 1 for an A/B.
+    SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_MULTI_STREAM = EnvBool(False)
     # Paged KV layout of the DeepSeek-V4 family pools: "v4" (584 B/token, every
     # GPU), "v41" (the SM100 FlashMLA V4.1 formats: 528 B fp8 SWA cache, fp8 or
     # fp4 compressed caches), "v41_new" (the same bytes interleaved per token, for
@@ -2208,6 +2228,10 @@ class Envs:
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
     SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE = EnvBool(False)
     SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE = EnvBool(False)
+    # Start NPU MemFabric Engram host-table lookups on a side stream before
+    # layer 0. Off by default: pre-staging every Engram layer holds extra HBM
+    # across the front layers and contends with compute for AIV cores.
+    SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH = EnvBool(False)
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_PRE = EnvBool(True)
@@ -2244,6 +2268,16 @@ class Envs:
     SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE = EnvBool(False)
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
+    # DeepSeek-V4.1 NPU: run the legacy A5 MQSMLA attention instead of the
+    # FlashMLA prefill/decode kernels. Pure-prefill deployments set this to
+    # keep the pre-cutover operator and skip the request-window contract.
+    SGLANG_NPU_DSV41_MQSMLA = EnvBool(False)
+    # DeepSeek-V4.1 bounded-replay tail: the tail runs no compressor (the source
+    # layer's compressed KV / index K is written before the tail starts), so the
+    # ratio row compaction that only feeds the compress kernels is dead work.
+    # Skip it and keep the page tables the tail attention and indexers read.
+    # On by default: 950 prefill is neutral within noise and curl outputs match.
+    SGLANG_NPU_DSV41_TAIL_SKIP_COMPRESS_ROWS = EnvBool(True)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16
     # dequant of the chunk's SWA and compressed history, instead of the decode kernel.
     SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL = EnvBool(False)
