@@ -21,6 +21,8 @@ from typing import List, Optional, Tuple
 
 import torch
 import torch_npu
+import triton
+import triton.language as tl
 from sgl_kernel_npu.operators.mem_cache import (
     kv_compress_epilog,
     kv_compress_epilog_v2,
@@ -45,6 +47,20 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
 )
 from sglang.srt.runtime_context import get_schedule
+
+
+@triton.jit
+def _store_draft_e8m0_kv(
+    values, scales, slots, cache, payload: tl.constexpr, groups: tl.constexpr
+):
+    row = tl.program_id(0)
+    slot = tl.load(slots + row).to(tl.int64)
+    if slot >= 0:
+        cache_row = cache + slot * (payload + groups)
+        k = tl.arange(0, payload)
+        g = tl.arange(0, groups)
+        tl.store(cache_row + k, tl.load(values + row * payload + k))
+        tl.store(cache_row + payload + g, tl.load(scales + row * groups + g))
 
 
 class NPUDeepSeekV4SingleKVPool(DeepSeekV4SingleKVPool):
@@ -457,7 +473,11 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 f"{npu_window_generation!r}"
             )
         self._npu_window_generation = npu_window_generation
-        self._v41_mqsmla_kv = use_dsv41_mqsmla_kv_layout()
+        # An explicitly pinned V4.1 Draft pool uses FlashMLA even when
+        # the target worker runs MQSMLA.
+        self._v41_mqsmla_kv = (
+            npu_window_generation != "v41" and use_dsv41_mqsmla_kv_layout()
+        )
         # The shared base sets this only for a draft ring; default it so the
         # SWA sink selection can tell a ring from a paged pool.
         self.swa_req_ring_size = None
@@ -1142,9 +1162,12 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             )
             return
         if layout is NPUDSV4KVLayout.V41_SWA_FP8:
-            self._write_dsv41_e8m0_kv(
-                buf=buf, cache_2d=cache_2d, slot_mapping=slot_mapping
-            )
+            if self._npu_window_generation == "v41":
+                self._write_draft_e8m0_kv(buf, cache_2d, slot_mapping)
+            else:
+                self._write_dsv41_e8m0_kv(
+                    buf=buf, cache_2d=cache_2d, slot_mapping=slot_mapping
+                )
             return
         if layout is NPUDSV4KVLayout.V41_CMP_FP4:
             self._write_dsv41_fp4_kv(
@@ -1172,6 +1195,26 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         )
 
         store_flashmla_kv(cache_2d, buf, slot_mapping)
+
+    @staticmethod
+    def _write_draft_e8m0_kv(
+        buf: torch.Tensor, cache_2d: torch.Tensor, slot_mapping: torch.Tensor
+    ) -> None:
+        rows, payload = cache_2d.shape
+        if rows == 0:
+            return
+        # CEIL matches the existing KV writer's round_scale=True.
+        values, scales = torch_npu.npu_dynamic_mx_quant(
+            cache_2d, dst_type=torch.float8_e4m3fn, scale_alg=1
+        )
+        _store_draft_e8m0_kv[(rows,)](
+            values.view(torch.uint8),
+            scales.view(torch.uint8),
+            slot_mapping.reshape(-1).contiguous(),
+            buf.view(torch.uint8),
+            payload,
+            payload // 32,
+        )
 
     def _write_dsv41_e8m0_kv(
         self,

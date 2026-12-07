@@ -4100,6 +4100,7 @@ class DeepseekV4AscendAttnBackend(
             and not is_npu_arch35()
         )
         self._validate_spec_support(model_runner.spec_algorithm)
+        self._draft_uses_528b = False
         if getattr(model_runner, "is_draft_worker", False):
             self._validate_draft_window_rows()
         self._dsv4_graph_tokens_per_req = int(model_runner.decode_num_tokens_per_req())
@@ -4324,12 +4325,7 @@ class DeepseekV4AscendAttnBackend(
             )
 
     def _validate_draft_window_rows(self) -> None:
-        """A draft worker's window rows must match the V4 sparse-attention op.
-
-        The pool builder pins a draft worker to the V4 generation while the
-        dispatch above infers it from the emptied ratio list; a mismatch otherwise
-        surfaces inside the op at the first graph capture.
-        """
+        """Select the Draft reader from the allocated SWA row format."""
         if not is_npu_arch35():
             return
         swa_pool = getattr(self.token_to_kv_pool, "swa_kv_pool", None)
@@ -4342,6 +4338,12 @@ class DeepseekV4AscendAttnBackend(
         expected = swa_pool.dsv4_arch35_packed_kv_dim
         layout = getattr(swa_pool, "layout", None)
         rows = getattr(swa_pool, "kv_cache_total_dim", None)
+        if self._is_dspark_draft_worker and layout is NPUDSV4KVLayout.V41_SWA_FP8:
+            if rows != 528:
+                raise ValueError(f"DSpark FlashMLA requires 528B SWA rows, got {rows}")
+            _dsv41_flashmla_failfast()
+            self._draft_uses_528b = True
+            return
         if layout is not NPUDSV4KVLayout.V4_FP8 or rows != expected:
             raise ValueError(
                 "draft SWA pool must use the V4 row format the V4 sparse-attention "
@@ -6605,6 +6607,9 @@ class DeepseekV4AscendAttnBackend(
         actual_seq_lengths_q_pa: torch.Tensor,
         actual_seq_lengths_kv: torch.Tensor,
     ) -> dict:
+        if self._draft_uses_528b:
+            # FlashMLA reads the SWA indices and lengths directly.
+            return {}
         fm = self.forward_metadata
         if self._is_dsv41_a3_dspark_draft:
             return {"c1a_metadata": self._dsv41_a3_draft_kernel_metadata(bs)}
@@ -6814,6 +6819,47 @@ class DeepseekV4AscendAttnBackend(
             **self._dsv41_a3_draft_attention_kwargs(metadata=fm),
         )
 
+    def _forward_draft_flashmla_swa(
+        self, q, layer, forward_batch, attn_sink, ori_kv
+    ) -> torch.Tensor:
+        from sglang.srt.hardware_backend.npu.attention.dsv41_flashmla_adapter import (
+            dsv41_flashmla_decode,
+        )
+        from sglang.srt.hardware_backend.npu.dsv4.flashmla_kv_ops.flash_mla_utils import (
+            convert_kv_index,
+        )
+
+        fm = self.forward_metadata
+        lengths = fm.ori_topk_length
+        if self.token_to_kv_pool._swa_local_layer_id(layer.layer_id) == 0:
+            batch = forward_batch.batch_size
+            width = int(forward_batch.spec_info.draft_token_num)
+            live_rows = batch * width
+            physical = fm.ori_sparse_indices.clone()
+            # Padded query rows retain their -1 indices and zero lengths.
+            convert_kv_index(
+                physical[:live_rows].view(batch, width, physical.shape[-1]),
+                self.page_size,
+                lengths[:live_rows].view(batch, width),
+                fm.swa_page_table[:batch],
+            )
+            fm.draft_flashmla_indices = physical
+        rows = lengths.shape[0]
+        out = dsv41_flashmla_decode(
+            q[:rows],
+            k_cache=ori_kv.view(torch.uint8),
+            indices=fm.draft_flashmla_indices,
+            topk_length=lengths.reshape(-1),
+            sinks=self._dsv41_attention_sinks(
+                attn_sink, q.device, int(self._dsv4_q_head_num)
+            ),
+            softmax_scale=layer.scaling,
+            live_rows=None,
+        )
+        if out.shape[0] < q.shape[0]:
+            out = F.pad(out, (0, 0, 0, 0, 0, q.shape[0] - out.shape[0]))
+        return out
+
     def _forward_swa(
         self,
         q: torch.Tensor,
@@ -6824,6 +6870,10 @@ class DeepseekV4AscendAttnBackend(
         fm = self.forward_metadata
         pool = self.token_to_kv_pool
         ori_kv = pool.get_swa_buffer(layer.layer_id)
+        if self._draft_uses_528b:
+            return self._forward_draft_flashmla_swa(
+                q, layer, forward_batch, attn_sink, ori_kv
+            )
         if self._is_dsv41_a3_dspark_draft:
             indices = getattr(fm, "ori_sparse_indices", None)
             num_rows = q.shape[0] if indices is None else indices.shape[0]
