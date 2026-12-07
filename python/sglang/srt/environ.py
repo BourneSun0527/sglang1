@@ -1324,6 +1324,7 @@ class Envs:
     # DeepGEMM experimental.v41f_wv_o_proj kernel when the geometry, FP8
     # weights and 32-core budget all match. Set to 0 to keep the two-step path.
     SGLANG_NPU_V41F_WV_O_PROJ = EnvBool(True)
+    SGLANG_NPU_DSPARK_BF16_WO_A = EnvBool(False)
     # Fuse the V4.1-Flash decode QKV-LoRA chain (x->qkv_a, q_a norm, kv
     # norm+RoPE+cache write, q_b + q RMSNorm+RoPE) into the DeepGEMM
     # experimental.v41f_qkv_lora kernel. Requires the 528-byte ue8m0 window

@@ -140,6 +140,9 @@ class DSparkAttention(MqaAttentionBase):
 
         self.alt_streams = alt_streams
         self._is_npu_arch22 = is_npu_arch22()
+        self._use_npu_bf16_wo_a = (
+            self.is_dsv41 and envs.SGLANG_NPU_DSPARK_BF16_WO_A.get() and is_npu_arch35()
+        )
         self._multi_stream_bs_limit = 128 if get_platform().is_blackwell else 64
         if _is_npu:
             self.register_buffer(
@@ -358,22 +361,7 @@ class DSparkAttention(MqaAttentionBase):
                 qk_nope_dim=o.shape[-1] - rd,
             )
 
-        o = o.view(
-            o.shape[0],
-            self.n_local_groups,
-            o.shape[1] * o.shape[2] // self.n_local_groups,
-        )
-        wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
-        if not _is_npu:
-            o = _apply_wo_a_bf16_matmul(
-                o,
-                wo_a,
-                is_decode=forward_batch.forward_mode.is_decode(),
-                is_target_verify=forward_batch.forward_mode.is_target_verify(),
-                fast_path=self.is_dsv41,
-            )
-        else:
-            o = torch.einsum("bgd,grd->bgr", o.float(), wo_a.float()).to(q.dtype)
+        o = self._project_wo_a(o, q.dtype, forward_batch.forward_mode)
         value = o.reshape(o.shape[0], o.shape[1] * o.shape[2])
         out, _ = self.wo_b(value, skip_all_reduce=defer_all_reduce)
         return (
@@ -381,6 +369,42 @@ class DSparkAttention(MqaAttentionBase):
             if _is_cuda and defer_all_reduce and self.attn_tp_size > 1
             else out
         )
+
+    def _project_wo_a(
+        self, output: torch.Tensor, dtype: torch.dtype, forward_mode
+    ) -> torch.Tensor:
+        tokens, heads, head_dim = output.shape
+        grouped = output.view(
+            tokens, self.n_local_groups, heads * head_dim // self.n_local_groups
+        )
+        weight = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+        if not _is_npu:
+            return _apply_wo_a_bf16_matmul(
+                grouped,
+                weight,
+                is_decode=forward_mode.is_decode(),
+                is_target_verify=forward_mode.is_target_verify(),
+                fast_path=self.is_dsv41,
+            )
+        if (
+            self._use_npu_bf16_wo_a
+            and grouped.shape[0] > 0
+            and grouped.dtype == weight.dtype == dtype == torch.bfloat16
+            and grouped.is_contiguous()
+            and weight.is_contiguous()
+        ):
+            import torch_npu
+
+            # [T, G, K] x [G, R, K] -> [T, G, R]. Keep the output
+            # token-major so WoB can flatten the last two dimensions.
+            return torch_npu.npu_transpose_batchmatmul(
+                grouped,
+                weight,
+                perm_x1=(1, 0, 2),
+                perm_x2=(0, 2, 1),
+                perm_y=(1, 0, 2),
+            )
+        return torch.einsum("tgd,grd->tgr", grouped.float(), weight.float()).to(dtype)
 
     @staticmethod
     def accepts_mxfp8_swizzled_input():
