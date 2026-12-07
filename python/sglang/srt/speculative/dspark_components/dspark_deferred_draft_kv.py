@@ -55,7 +55,7 @@ class DeferredDraftKVStore:
         # SGLANG_OPT_DSV41_DSPARK_ONE_LAUNCH_COMMIT_STAGE: stage() in one Triton launch.
         self._one_launch_stage = (
             envs.SGLANG_OPT_DSV41_DSPARK_ONE_LAUNCH_COMMIT_STAGE.get()
-            and torch.device(device).type == "cuda"
+            and torch.device(device).type in ("cuda", "npu")
         )
         # On NPU a side-stream fork/join is a graph-external event wait (the
         # Target -> Draft bubble).  Run the projection/store on the current
