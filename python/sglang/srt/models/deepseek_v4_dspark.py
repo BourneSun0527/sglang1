@@ -101,6 +101,18 @@ def apply_rotary_emb(
     return y
 
 
+def _resolve_npu_wo_a_bmm(is_dsv41: bool):
+    if (
+        is_dsv41
+        and envs.SGLANG_NPU_DSPARK_BF16_WO_A.get()
+        and is_npu_arch35()
+    ):
+        import torch_npu
+
+        return torch_npu.npu_transpose_batchmatmul
+    return None
+
+
 class DSparkAttention(MqaAttentionBase):
     def __init__(
         self,
@@ -141,15 +153,7 @@ class DSparkAttention(MqaAttentionBase):
 
         self.alt_streams = alt_streams
         self._is_npu_arch22 = is_npu_arch22()
-        self._npu_wo_a_bmm = None
-        if (
-            self.is_dsv41
-            and envs.SGLANG_NPU_DSPARK_BF16_WO_A.get()
-            and is_npu_arch35()
-        ):
-            import torch_npu
-
-            self._npu_wo_a_bmm = torch_npu.npu_transpose_batchmatmul
+        self._npu_wo_a_bmm = _resolve_npu_wo_a_bmm(self.is_dsv41)
         self._multi_stream_bs_limit = 128 if get_platform().is_blackwell else 64
         if _is_npu:
             self.register_buffer(
@@ -344,6 +348,8 @@ class DSparkAttention(MqaAttentionBase):
 
         if o.shape[1] != self.n_local_heads:
             o = o[:, : self.n_local_heads, :]
+            if self._npu_wo_a_bmm is not None:
+                o = o.contiguous()
 
         if not _is_npu:
             fused_rope_inplace(

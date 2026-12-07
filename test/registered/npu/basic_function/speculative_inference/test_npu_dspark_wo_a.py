@@ -1,12 +1,18 @@
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.models.deepseek_v4_dspark import DSparkAttention
+from sglang.srt.models import deepseek_v4_dspark
+from sglang.srt.models.deepseek_v4_dspark import (
+    DSparkAttention,
+    _resolve_npu_wo_a_bmm,
+)
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=10, suite="extra-a-test-npu")
@@ -49,3 +55,24 @@ def test_dspark_wo_a_preserves_group_and_token_order(case):
     if use_bmm:
         assert actual.is_contiguous()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_resolve_npu_wo_a_bmm_gating(monkeypatch):
+    sentinel = object()
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_npu",
+        SimpleNamespace(npu_transpose_batchmatmul=sentinel),
+    )
+
+    with envs.SGLANG_NPU_DSPARK_BF16_WO_A.override(False):
+        monkeypatch.setattr(deepseek_v4_dspark, "is_npu_arch35", lambda: True)
+        assert _resolve_npu_wo_a_bmm(True) is None
+
+    with envs.SGLANG_NPU_DSPARK_BF16_WO_A.override(True):
+        monkeypatch.setattr(deepseek_v4_dspark, "is_npu_arch35", lambda: False)
+        assert _resolve_npu_wo_a_bmm(True) is None
+
+        monkeypatch.setattr(deepseek_v4_dspark, "is_npu_arch35", lambda: True)
+        assert _resolve_npu_wo_a_bmm(False) is None
+        assert _resolve_npu_wo_a_bmm(True) is sentinel
