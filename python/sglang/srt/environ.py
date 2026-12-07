@@ -1333,6 +1333,8 @@ class Envs:
     # two-step path.
     SGLANG_NPU_V41F_QKV_LORA = EnvBool(True)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
+    # Overlap A5 V4.1 DSpark verify metadata with the model prelude in the graph.
+    SGLANG_NPU_DSV41_VERIFY_METADATA_MULTI_STREAM = EnvBool(False)
     # Largest prefill chunk whose Engram gate may use the fused tile kernel; the
     # kernel was validated on decode/verify shapes and tiles rows, so a prefill
     # chunk up to this many tokens runs it too. Larger chunks keep the unfused
