@@ -927,13 +927,25 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             residual_batch.clear(forward_batch)
 
     @cached_property
-    def _draft_attn_boundaries(self) -> tuple[Optional[mhc.HcNextBoundary], ...]:
-        return tuple(
+    def _draft_mhc_boundaries(
+        self,
+    ) -> tuple[tuple[mhc.HcNextBoundary, Optional[mhc.HcNextBoundary]], ...]:
+        """Describe the FFN and next attention consumers for each Draft stage."""
+        next_attention = tuple(
             mhc.make_boundary(
                 stage.input_layernorm, accepts_mxfp8=False, hc=stage.attn_hc
             )
             for stage in self.stages[1:]
         ) + (None,)
+        return tuple(
+            (
+                mhc.make_boundary(
+                    stage.post_attention_layernorm, accepts_mxfp8=False, hc=stage.ffn_hc
+                ),
+                attention,
+            )
+            for stage, attention in zip(self.stages, next_attention)
+        )
 
     def _forward_impl(self, input_ids, positions, forward_batch, input_embeds):
         if input_embeds is None:
@@ -948,11 +960,15 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         with get_global_expert_distribution_recorder().disable_this_region():
             if self.use_npu_draft_mega_mhc:
                 state = mhc.HcState(x)
-                for stage, next_attention in zip(
-                    self.stages, self._draft_attn_boundaries
+                for stage, (ffn_boundary, next_attention) in zip(
+                    self.stages, self._draft_mhc_boundaries
                 ):
                     state = stage.forward_with_mhc_state(
-                        positions, state, forward_batch, next_attention
+                        positions,
+                        state,
+                        forward_batch,
+                        next_attention,
+                        ffn_boundary=ffn_boundary,
                     )
                 x, pre = state.residual, state.pre
             else:
@@ -1133,7 +1149,8 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     def post_load_weights(self, is_nextn=False, weight_names=None):
         for stage in self.stages:
             stage.refresh_mhc_norm_weight_cache()
-        self.__dict__.pop("_draft_attn_boundaries", None)
+        # The boundaries hold the norm and HcSubLayer built from the loaded weights.
+        self.__dict__.pop("_draft_mhc_boundaries", None)
 
     def _assert_confidence_head_loaded(
         self, *, params_dict: dict, loaded_params: set

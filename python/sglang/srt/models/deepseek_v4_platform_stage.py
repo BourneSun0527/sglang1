@@ -596,34 +596,49 @@ class NonCudaDSparkMixin(NonCudaDecoderMixin):
         attn_state: mhc.HcState,
         forward_batch: ForwardBatch,
         next_attention: Optional[mhc.HcNextBoundary],
+        *,
+        ffn_boundary: Optional[mhc.HcNextBoundary] = None,
     ) -> mhc.HcState:
+        """Consume this stage's attention input and prepare the next consumer."""
         assert self.attn_hc is not None and self.ffn_hc is not None
-        hidden_states = attn_state.residual
+        residual = attn_state.residual
         stats_stream = None
-        if mhc.use_stats_stream(self.hc_cfg, forward_batch, hidden_states):
+        if mhc.use_stats_stream(self.hc_cfg, forward_batch, residual):
             stats_stream = self.hc_stats_stream
 
-        residual = hidden_states
         mhc.fork_stats_stream(stats_stream)
         x = mhc.combine(self.attn_hc, attn_state)
         with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
             x = self.self_attn(positions, x, forward_batch)
-        attn_pre, attn_post, attn_comb = mhc.mix_stats_from_state(
-            self.attn_hc, hidden_states, attn_state, stats_stream
+        attn_stats = mhc.mix_stats_from_state(
+            self.attn_hc, residual, attn_state, stats_stream
         )
         attn_state.release()
         if stats_stream is not None:
             torch.cuda.current_stream().wait_stream(stats_stream)
-        hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
+        if ffn_boundary is None:
+            pre, post, comb = attn_stats
+            ffn_state = mhc.HcState(self.hc_post(x, residual, post, comb), pre)
+        else:
+            # MegaMHC can hand the normalized BF16 input and FFN mix to combine.
+            ffn_state = mhc.run_attn_post(
+                self.attn_hc,
+                x,
+                residual,
+                stats_stream=None,
+                next=ffn_boundary,
+                world_size=self.self_attn.attn_tp_size,
+                precomputed=attn_stats,
+            )
 
-        residual = hidden_states
+        residual = ffn_state.residual
         mhc.fork_stats_stream(stats_stream)
-        ffn_state = mhc.HcState(hidden_states, attn_pre)
         x = mhc.combine(self.ffn_hc, ffn_state)
         x = self._run_ffn(x, forward_batch)
-        ffn_pre, ffn_post, ffn_comb = mhc.mix_stats_from_state(
-            self.ffn_hc, hidden_states, ffn_state, stats_stream
+        ffn_stats = mhc.mix_stats_from_state(
+            self.ffn_hc, residual, ffn_state, stats_stream
         )
+        ffn_state.release()
         if stats_stream is not None:
             torch.cuda.current_stream().wait_stream(stats_stream)
         if next_attention is not None:
@@ -634,10 +649,10 @@ class NonCudaDSparkMixin(NonCudaDecoderMixin):
                 stats_stream=None,
                 next=next_attention,
                 world_size=self.mlp.tp_size,
-                precomputed=(ffn_pre, ffn_post, ffn_comb),
+                precomputed=ffn_stats,
             )
-        hidden_states = self.hc_post(x, residual, ffn_post, ffn_comb)
-        return mhc.HcState(hidden_states, ffn_pre)
+        pre, post, comb = ffn_stats
+        return mhc.HcState(self.hc_post(x, residual, post, comb), pre)
 
     def _run_ffn(self, x: torch.Tensor, forward_batch: ForwardBatch) -> torch.Tensor:
         shape = x.shape
