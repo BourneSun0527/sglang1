@@ -541,9 +541,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
     def _window_kv_layout(self):
         """Row format of the non-compressed (full/swa/window) pools.
 
-        A draft worker stays on the V4 row format: its forward runs the V4
-        sparse-attention op even when the target is V4.1. ``_build_dsv4_kv_pool``
-        pins that through ``npu_window_generation``.
+        ``_build_dsv4_kv_pool`` pins the draft generation to the reader it uses.
+        The default Draft reader uses the V4 row format. The 528B Draft reader
+        uses the V4.1 FlashMLA row format.
         """
         if self._is_v41_model():
             if not is_npu_arch35():
