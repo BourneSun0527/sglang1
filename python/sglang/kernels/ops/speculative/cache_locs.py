@@ -571,6 +571,12 @@ def assign_extend_cache_locs_uniform(
     anchor_src=None,
     anchor_out=None,
     anchor_stride=0,
+    req_index_stride: tl.constexpr = 1,
+    start_offset_stride: tl.constexpr = 1,
+    token_table_col_stride: tl.constexpr = 1,
+    position_row_stride: tl.constexpr = 0,
+    position_col_stride: tl.constexpr = 1,
+    anchor_src_stride: tl.constexpr = 1,
 ):
     """Uniform-length variant of assign_extend_cache_locs: every row extends
     exactly draft_token_num tokens, so the end offset is start +
@@ -578,25 +584,29 @@ def assign_extend_cache_locs_uniform(
     offset is pid * draft_token_num (no cross-row prefix-sum loads)."""
     BLOCK_SIZE: tl.constexpr = 64
     pid = tl.program_id(axis=0)
-    kv_start = tl.load(start_offset + pid)
+    kv_start = tl.load(start_offset + pid * start_offset_stride)
     token_pool = (
         req_to_token
-        + tl.load(req_pool_indices + pid).to(tl.int64) * token_table_row_stride
+        + tl.load(req_pool_indices + pid * req_index_stride).to(tl.int64)
+        * token_table_row_stride
     )
     out_cache_ptr = out_cache_loc + pid * draft_token_num
     if anchor_out is not None:
-        tl.store(anchor_out + pid * anchor_stride, tl.load(anchor_src + pid))
+        tl.store(
+            anchor_out + pid * anchor_stride,
+            tl.load(anchor_src + pid * anchor_src_stride),
+        )
 
     offs = tl.arange(0, BLOCK_SIZE)
     num_loop = tl.cdiv(draft_token_num, BLOCK_SIZE)
     for i in range(num_loop):
         o = offs + i * BLOCK_SIZE
         mask = o < draft_token_num
-        data = tl.load(token_pool + kv_start + o, mask=mask)
+        data = tl.load(token_pool + (kv_start + o) * token_table_col_stride, mask=mask)
         tl.store(out_cache_ptr + o, data, mask=mask)
         if positions_out is not None:
             tl.store(
-                positions_out + pid * draft_token_num + o,
+                positions_out + pid * position_row_stride + o * position_col_stride,
                 kv_start.to(tl.int64) + o,
                 mask=mask,
             )
@@ -639,10 +649,11 @@ def assign_extend_cache_locs_uniform_func(
     offsets inside the kernel, removing the eager `seq_lens + draft_token_num`
     add from the host critical path. Optional v2p tables fill physical FULL
     and SWA write windows in the same launch; the returned ids stay virtual.
-    Mapping tables and output buffers must be contiguous, with one output
-    per gathered token. Translation is rank-local (no DCP widening).
-    ``positions_out`` ([batch, draft_token_num] int64) gets start + column and
-    ``anchor_out[:, 0]`` gets ``anchor_src``, in the same launch.
+    Physical mapping tables and their output buffers must be contiguous,
+    with one output per gathered token. Translation is rank-local.
+    ``positions_out`` ([batch, draft_token_num]) gets start + column.
+    Callers that supply ``anchor_out`` ([batch, width]) also supply one
+    ``anchor_src`` token per row ([batch]) to write to column zero.
     """
     if full_v2p is not None:
         assert full_out is not None and full_out.numel() == batch_size * draft_token_num
@@ -653,25 +664,12 @@ def assign_extend_cache_locs_uniform_func(
             and swa_out.is_contiguous()
             and swa_v2p.is_contiguous()
         )
-    # The NPU path only gathers virtual slots. Positions are dense, but
-    # the token table and anchor output may have padding between rows.
+    # DSpark supplies anchor_out when input fusion is enabled.
+    # NPU fuses virtual slots only, using the actual tensor strides.
     fuse_npu_inputs = (
-        _is_npu
+        anchor_out is not None
         and batch_size > 0
         and full_v2p is None
-        and positions_out is not None
-        and anchor_out is not None
-        and anchor_src is not None
-        and req_to_token.ndim == 2
-        and req_to_token.dtype == torch.int32
-        and req_to_token.stride(1) == 1
-        and req_pool_indices.is_contiguous()
-        and start_offset.is_contiguous()
-        and positions_out.is_contiguous()
-        and positions_out.dtype == torch.int64
-        and anchor_src.is_contiguous()
-        and anchor_out.ndim == 2
-        and anchor_src.dtype == anchor_out.dtype
         and _is_ascend_950()
     )
     if _is_cuda or _is_hip or _is_musa or _is_xpu or fuse_npu_inputs:
@@ -680,12 +678,16 @@ def assign_extend_cache_locs_uniform_func(
             dtype=torch.int32 if fuse_npu_inputs else torch.int64,
             device=device,
         )
+        table_row_stride, table_col_stride = req_to_token.stride()
+        position_row_stride, position_col_stride = (
+            (0, 1) if positions_out is None else positions_out.stride()
+        )
         assign_extend_cache_locs_uniform[(batch_size,)](
             req_pool_indices,
             req_to_token,
             start_offset,
             out_cache_loc,
-            req_to_token.stride(0),
+            table_row_stride,
             draft_token_num,
             full_v2p=full_v2p,
             swa_v2p=swa_v2p,
@@ -698,6 +700,12 @@ def assign_extend_cache_locs_uniform_func(
             anchor_src=anchor_src,
             anchor_out=anchor_out,
             anchor_stride=0 if anchor_out is None else anchor_out.stride(0),
+            req_index_stride=req_pool_indices.stride(0),
+            start_offset_stride=start_offset.stride(0),
+            token_table_col_stride=table_col_stride,
+            position_row_stride=position_row_stride,
+            position_col_stride=position_col_stride,
+            anchor_src_stride=1 if anchor_src is None else anchor_src.stride(0),
         )
         return out_cache_loc
 
