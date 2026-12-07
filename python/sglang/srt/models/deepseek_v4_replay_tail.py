@@ -68,8 +68,8 @@ from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
     enter_late_layer_dp,
     exit_late_layer_dp,
 )
-from sglang.srt.models.deepseek_v4_mhc import HcState
-from sglang.srt.runtime_context import get_flags, get_parallel
+from sglang.srt.models.deepseek_v4_mhc import HcNormed, HcState
+from sglang.srt.runtime_context import get_flags, get_parallel, get_schedule
 from sglang.srt.utils import is_cuda, is_npu
 
 if TYPE_CHECKING:
@@ -157,7 +157,7 @@ def _flatten_state(state: HcState):
     """The state's row tensors, whether ``pre`` is among them, and the inverse.
     The normed input and mix stats are dropped (the first tail layer rebuilds
     them), so every step keys the same graphs."""
-    assert isinstance(state.streams, torch.Tensor), "tail graphs are CUDA only"
+    assert isinstance(state.streams, torch.Tensor), "tail graphs require tensor streams"
     has_pre = state.pre is not None
     leaves = [state.streams, state.pre] if has_pre else [state.streams]
 
@@ -165,6 +165,43 @@ def _flatten_state(state: HcState):
         return HcState(tensors[0], tensors[1] if has_pre else None)
 
     return leaves, has_pre, rebuild
+
+
+def _flatten_npu_tail_state(state: HcState):
+    """Carry the eager boundary's normed rows and already-computed mix coefficients."""
+    leaves, has_pre, rebuild_base = _flatten_state(state)
+    has_normed = isinstance(state.input, HcNormed)
+    has_stats = state.stats is not None
+    num_base = len(leaves)
+    if has_normed:
+        leaves.append(state.input.rows)
+    if has_stats:
+        leaves.extend(state.stats)
+
+    def rebuild(values):
+        result = rebuild_base(values[:num_base])
+        if has_normed:
+            result.input = HcNormed(values[num_base])
+        if has_stats:
+            result.stats = tuple(values[num_base + int(has_normed) :])
+        return result
+
+    return leaves, (has_pre, has_normed, has_stats), rebuild
+
+
+@contextmanager
+def _npu_tail_capture_queue():
+    # The scheduler owns submissions on this device. Switch only for a cold
+    # graph: torch_npu drains pending NPU work when it changes queue levels.
+    previous = torch.npu.get_task_queue_enable()
+    if previous != 2:
+        yield
+        return
+    torch.npu.set_task_queue_enable(1)
+    try:
+        yield
+    finally:
+        torch.npu.set_task_queue_enable(previous)
 
 
 class DecoderReplayTail:
@@ -179,12 +216,20 @@ class DecoderReplayTail:
         self._model = model
         self._layer_ids = layer_ids
         self._layers = None
+        capture_scope = nullcontext
+        if is_npu() and envs.SGLANG_NPU_DECODER_TAIL_GRAPH_CAPTURE_QUEUE_SWITCH.get():
+            capture_scope = _npu_tail_capture_queue
         self.runner = RowBucketGraphRunner(
-            row_step=row_step, max_rows=max_rows, label="Decoder tail graph"
+            row_step=row_step,
+            max_rows=max_rows,
+            label="Decoder tail graph",
+            capture_scope=capture_scope,
+            capture_all_buckets=not (is_npu() and envs.SGLANG_NPU_DECODER_TAIL_GRAPH_ON_DEMAND.get()),
         )
         self._static_ids_global: dict[torch.dtype, torch.Tensor] = {}
         # Older, smaller sets stay alive for the graphs that write and read them.
         self._bridge_buffers: dict[tuple, List[List[Optional[torch.Tensor]]]] = {}
+        self._mhc_schema_vote: tuple[torch.Tensor, torch.Tensor] | None = None
         self._logged_uncaptured_break = False
 
     @classmethod
@@ -262,6 +307,12 @@ class DecoderReplayTail:
             counts = forward_batch.global_num_tokens_cpu
             self.runner.ready(max(counts) if dp and counts else num_tokens)
             return False, None
+        if is_npu():
+            chunk_limit = envs.SGLANG_NPU_DECODER_TAIL_GRAPH_MAX_PREFILL_CHUNK_ROWS.get()
+            if chunk_limit > 0:
+                chunk_rows = get_schedule().chunked_prefill_size
+                if chunk_rows is None or chunk_rows > chunk_limit:
+                    return False, None
         if not (tail is not None or (dp and forward_batch.is_extend_in_batch)):
             return False, None
         if forward_batch.dp_spec_prefill_coordination_applied:
@@ -378,6 +429,24 @@ class DecoderReplayTail:
             and get_attn_backend().token_to_kv_pool.request_window is None
         )
 
+    def _agree_on_mhc_schema(
+        self, schema: tuple[bool, bool, bool], num_ranks: int
+    ) -> bool:
+        # The optional inputs change the graph key and tensor list. Keep
+        # this CPU collective on every replay so all ranks choose the same
+        # graph schema or all run eager. The blocking gather owns the buffers
+        # until it returns, and the runner handles one forward at a time.
+        if self._mhc_schema_vote is None or self._mhc_schema_vote[1].numel() != num_ranks:
+            self._mhc_schema_vote = (
+                torch.empty(1, dtype=torch.int64, device="cpu"),
+                torch.empty(num_ranks, dtype=torch.int64, device="cpu"),
+            )
+        local, peers = self._mhc_schema_vote
+        code = sum(int(present) << i for i, present in enumerate(schema))
+        local.fill_(code)
+        all_gather_single(peers, local, group=get_parallel().tp_group.cpu_group)
+        return all(peer == code for peer in peers.tolist())
+
     def run(
         self,
         *,
@@ -419,7 +488,29 @@ class DecoderReplayTail:
         gather_ids = gather and self._model.late_layer_vl_routing
         if input_ids_global is None:
             input_ids_global = input_ids
-        leaves, has_pre, rebuild = _flatten_state(state)
+        preserve_mhc_state = (
+            eager_npu_tail and envs.SGLANG_NPU_DECODER_TAIL_GRAPH_PRESERVE_MHC_STATE.get()
+        )
+        if preserve_mhc_state:
+            leaves, state_key, rebuild = _flatten_npu_tail_state(state)
+            if dp_rows is not None and not self._agree_on_mhc_schema(
+                state_key, len(dp_rows)
+            ):
+                return self._run_layers_eagerly(
+                    state=state,
+                    positions=positions,
+                    input_ids=input_ids,
+                    input_ids_global=input_ids_global,
+                    forward_batch=forward_batch,
+                    capture_dspark=capture_dspark,
+                    dp_rows=dp_rows,
+                )
+            if not getattr(self, "_logged_npu_tail_state", False):
+                self._logged_npu_tail_state = True
+                logger.info("NPU tail graph mHC state schema: %s", state_key)
+        else:
+            leaves, has_pre, rebuild = _flatten_state(state)
+            state_key = has_pre
         num_state = len(leaves)
         live = [*leaves, positions, input_ids]
         if not gather:
@@ -476,9 +567,16 @@ class DecoderReplayTail:
             finally:
                 exit_late_layer_dp(batch, saved)
 
-        key = (capture_dspark, has_pre, layout, gather_ids, capture_attention)
+        exact_attention_bucket = (
+            capture_attention and envs.SGLANG_NPU_TAIL_GRAPH_EXACT_MULTI_REQUEST.get()
+        )
+        key = (capture_dspark, state_key, layout, gather_ids, capture_attention)
         if capture_attention:
             backend = get_attn_backend()
+            if exact_attention_bucket:
+                # Live SWA windows use exact dispatch tables, so padding
+                # these rows into a larger graph bucket changes the layout.
+                key += (positions.shape[0],)
 
             @contextmanager
             def batch_scope(batch, inputs):
@@ -520,6 +618,7 @@ class DecoderReplayTail:
                 else None
             ),
             may_capture=may_capture,
+            exact_bucket=exact_attention_bucket,
         )
         if (
             eager_npu_tail
