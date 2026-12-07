@@ -103,11 +103,7 @@ def apply_rotary_emb(
 
 
 def _resolve_npu_wo_a_bmm(is_dsv41: bool):
-    if (
-        is_dsv41
-        and envs.SGLANG_NPU_DSPARK_BF16_WO_A.get()
-        and is_npu_arch35()
-    ):
+    if is_dsv41 and envs.SGLANG_NPU_DSPARK_BF16_WO_A.get() and is_npu_arch35():
         import torch_npu
 
         return torch_npu.npu_transpose_batchmatmul
@@ -973,7 +969,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         get_embedding: bool = False,
         pp_proxy_tensors=None,
     ) -> LogitsProcessorOutput:
-        if not _is_cuda:
+        if not (_is_cuda or _is_npu):
             return self._forward_impl(input_ids, positions, forward_batch, input_embeds)
         from sglang.srt.layers.moe.mega_gate import mega_gate_forward_scope
 
@@ -983,13 +979,17 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                     input_ids, positions, forward_batch, input_embeds
                 )
         finally:
-            residual_batch.clear(forward_batch)
+            if _is_cuda:
+                residual_batch.clear(forward_batch)
 
     @cached_property
     def _draft_mhc_boundaries(
         self,
     ) -> tuple[tuple[mhc.HcNextBoundary, Optional[mhc.HcNextBoundary]], ...]:
-        """Describe the FFN and next attention consumers for each Draft stage."""
+        """Describe the FFN and next attention consumers for each draft stage.
+
+        Only the FFN consumes a prequantized handoff, via its MegaMoE buffer.
+        """
         next_attention = tuple(
             mhc.make_boundary(
                 stage.input_layernorm, accepts_mxfp8=False, hc=stage.attn_hc
@@ -999,7 +999,10 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         return tuple(
             (
                 mhc.make_boundary(
-                    stage.post_attention_layernorm, accepts_mxfp8=False, hc=stage.ffn_hc
+                    stage.post_attention_layernorm,
+                    accepts_mxfp8=False,
+                    hc=stage.ffn_hc,
+                    npu_mxfp8=mhc.npu_mega_moe_handoff_of(stage.mlp),
                 ),
                 attention,
             )
