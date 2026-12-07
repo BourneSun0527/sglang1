@@ -72,7 +72,7 @@
   "/set_trace_level": "admin_optional",
   "/slow_down": "admin_force",
   "/start_expert_distribution_record": "admin_force",
-  "/start_profile": "admin_force",
+  "/start_profile": "admin_optional",
   "/stats": "normal",
   "/stop_expert_distribution_record": "admin_force",
   "/stop_profile": "admin_force",

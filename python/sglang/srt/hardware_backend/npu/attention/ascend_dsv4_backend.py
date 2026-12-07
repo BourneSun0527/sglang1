@@ -4862,6 +4862,41 @@ class DeepseekV4AscendAttnBackend(
                 device=device,
             )
 
+    def glue_target_verify_metadata(self) -> str:
+        # NPU A5 DSV4.1 static verify: the replay prep reads only device
+        # tensors (the V4.1 replay ctx has no host mirror), so the metadata
+        # glue graph can capture it instead of running it eagerly per replay.
+        for bad, why in (
+            (not is_npu_arch35(), "not arch35"),
+            (not getattr(self, "_dsv4_is_v41_model", False), "not a V4.1 model"),
+            (not self._is_dspark_algorithm, "not DSpark"),
+            (self.needs_cpu_seq_lens, "host sequence lengths"),
+            # A request window is fine on NPU: its in-graph refresh runs via
+            # init_forward_metadata_in_graph (_window_in_graph), and the
+            # out-of-graph prep then skips the window/kernel-metadata work.
+            (get_parallel().attn_cp_size != 1, "context parallelism"),
+            (
+                read_ragged_verify_mode() is not RaggedVerifyMode.STATIC,
+                "ragged verify",
+            ),
+        ):
+            if bad:
+                return why
+        return ""
+
+    def glue_draft_metadata(self) -> str:
+        for bad, why in (
+            (not is_npu_arch35(), "not arch35"),
+            (not getattr(self, "_dsv4_is_v41_model", False), "not a V4.1 model"),
+            (not self._is_dspark_draft_worker, "not the DSpark draft runner"),
+            (self.needs_cpu_seq_lens, "host sequence lengths"),
+            (self.request_window is not None, "a request window"),
+            (get_parallel().attn_cp_size != 1, "context parallelism"),
+        ):
+            if bad:
+                return why
+        return ""
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
@@ -5603,13 +5638,20 @@ class DeepseekV4AscendAttnBackend(
         seq_lens = ctx.live_seq_lens[: ctx.raw_bs]
         req_pool_indices = ctx.forward_batch.req_pool_indices[: ctx.raw_bs]
         if self._draft_swa_ring_size is not None:
-            table = self._draft_ring_page_table(
-                req_pool_indices=req_pool_indices,
-                logical_pages=self._draft_logical_pages(
-                    ctx.live_host[: ctx.raw_bs] if ctx.live_host is not None else None,
+            # The metadata graph has no CPU length mirror. Use its captured
+            # table width so page planning stays on device.
+            logical_pages = (
+                self.graph_metadata["swa_page_table"].shape[1]
+                if ctx.live_host is None
+                else self._draft_logical_pages(
+                    ctx.live_host[: ctx.raw_bs],
                     ctx.tokens_per_bs,
                     seq_lens=seq_lens,
-                ),
+                )
+            )
+            table = self._draft_ring_page_table(
+                req_pool_indices=req_pool_indices,
+                logical_pages=logical_pages,
             )
             self._copy_page_table_into_graph("swa_page_table", table)
 
@@ -5680,11 +5722,69 @@ class DeepseekV4AscendAttnBackend(
         metadata = self.graph_metadata[metadata_key]
         bs = forward_batch.batch_size
         req_pool_indices = forward_batch.req_pool_indices
+        forward_mode = forward_batch.forward_mode
+        spec_info = forward_batch.spec_info
+
+        # Host-free replay path (NPU A5 DSV4.1): the metadata glue graph
+        # captures this prep, so no per-replay host max_len may be read.  Copy
+        # the full captured width and zero the tail with a device mask; the
+        # operators bound their reads by seq_lens, so the extra copied columns
+        # are inert once masked.
+        if (
+            not in_capture
+            and is_npu_arch35()
+            and getattr(self, "_dsv4_is_v41_model", False)
+        ):
+            seq_lens = forward_batch.seq_lens[:bs].to(torch.int64)
+            max_len = seq_lens.max()
+            is_dflash_verify = (
+                spec_info is not None
+                and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+            )
+            if forward_mode.is_target_verify() and not is_dflash_verify:
+                max_len = max_len + self.speculative_num_draft_tokens
+            elif forward_mode.is_decode_or_idle() and spec_info is not None:
+                max_len = max_len + self.speculative_step_id + 1
+            max_seq_pages = (max_len + self.page_size - 1) // self.page_size
+            src_cols = min(
+                metadata.block_tables.shape[1] * self.page_size,
+                self.req_to_token.shape[1],
+            )
+            src = (
+                self.req_to_token[
+                    req_pool_indices[:bs], 0 : src_cols : self.page_size
+                ]
+                // self.page_size
+            )
+            width = metadata.block_tables.shape[1]
+            pages = torch.arange(width, device=metadata.block_tables.device)
+            keep = (pages < max_seq_pages).to(metadata.block_tables.dtype)
+            metadata.block_tables[:bs].zero_()
+            metadata.block_tables[:bs, : src.shape[1]].copy_(src)
+            metadata.block_tables[:bs].mul_(keep)
+            if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
+                full_page_locs = self.req_to_token[
+                    req_pool_indices[:bs], 0 : src_cols : self.page_size
+                ]
+                swa = (
+                    self.full_to_swa_index_mapping[full_page_locs]
+                    // self.page_size
+                )
+                swa_width = metadata.block_tables_swa.shape[1]
+                swa_pages = torch.arange(
+                    swa_width, device=metadata.block_tables_swa.device
+                )
+                swa_keep = (swa_pages < max_seq_pages).to(
+                    metadata.block_tables_swa.dtype
+                )
+                metadata.block_tables_swa[:bs].zero_()
+                metadata.block_tables_swa[:bs, : swa.shape[1]].copy_(swa)
+                metadata.block_tables_swa[:bs].mul_(swa_keep)
+            return metadata
+
         seq_lens_cpu = (
             forward_batch.seq_lens.cpu() if in_capture else forward_batch.seq_lens_cpu
         )
-        forward_mode = forward_batch.forward_mode
-        spec_info = forward_batch.spec_info
 
         if seq_lens_cpu is not None:
             max_len = seq_lens_cpu[:bs].max().item()
