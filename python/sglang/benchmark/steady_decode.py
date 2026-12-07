@@ -18,7 +18,9 @@ def install_host_timing(scheduler, target):
     import torch.distributed as dist
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.scheduler_components.dp_attn import SchedulerDPAttnAdapter
+    from sglang.srt.mem_cache import allocation
     from sglang.srt.speculative import dflash_info_v2
+    from sglang.srt.utils import is_npu
 
     thread = threading.local()
     pending = {}
@@ -29,11 +31,11 @@ def install_host_timing(scheduler, target):
     update_batch = scheduler.update_running_batch
     alloc_for_spec_decode = dflash_info_v2.alloc_for_spec_decode
 
-    def time_call(fn, label, *, update_only=False):
+    def time_call(fn, label, *, scope=None):
         @wraps(fn)
         def timed(*args, **kwargs):
             events = getattr(thread, "events", None)
-            if events is None or (update_only and not getattr(thread, "in_update", False)):
+            if events is None or (scope and not getattr(thread, scope, False)):
                 return fn(*args, **kwargs)
             name = thread.phase + label
             events.append((name + "_enter", time.monotonic_ns()))
@@ -55,11 +57,24 @@ def install_host_timing(scheduler, target):
     def alloc(*args, num_needed_tokens, **kwargs):
         events = getattr(thread, "events", None)
         recording = events is not None and getattr(thread, "in_update", False)
-        if recording:
-            events.append(("alloc_for_spec_decode_enter", time.monotonic_ns(), num_needed_tokens))
-        result = alloc_for_spec_decode(*args, num_needed_tokens=num_needed_tokens, **kwargs)
-        if recording:
-            events.append(("alloc_for_spec_decode_exit", time.monotonic_ns()))
+        if not recording:
+            return alloc_for_spec_decode(*args, num_needed_tokens=num_needed_tokens, **kwargs)
+        start = time.monotonic_ns()
+        enter_index = len(events)
+        events.append(("alloc_for_spec_decode_enter", start))
+        thread.in_spec_alloc = True
+        try:
+            result = alloc_for_spec_decode(*args, num_needed_tokens=num_needed_tokens, **kwargs)
+        finally:
+            thread.in_spec_alloc = False
+        events.append(("alloc_for_spec_decode_exit", time.monotonic_ns()))
+        # Count growing rows outside the allocator timer, using existing CPU mirrors.
+        growing = 0
+        if num_needed_tokens:
+            growing = sum(nxt > cur for cur, nxt in zip(
+                kwargs["cur_kv_lens_cpu"].tolist(), kwargs["nxt_kv_lens_cpu"].tolist(), strict=True
+            ))
+        events[enter_index] = ("alloc_for_spec_decode_enter", start, num_needed_tokens, growing)
         return result
 
     @wraps(prepare)
@@ -102,7 +117,16 @@ def install_host_timing(scheduler, target):
         setattr(dist, name, time_call(getattr(dist, name), name))
     scheduler.update_running_batch = time_call(update, "update_running_batch")
     for name in ("filter_batch", "check_decode_mem", "prepare_for_decode", "maybe_evict_swa"):
-        setattr(ScheduleBatch, name, time_call(getattr(ScheduleBatch, name), name, update_only=True))
+        setattr(ScheduleBatch, name, time_call(getattr(ScheduleBatch, name), name, scope="in_update"))
+    alloc_hooks = [(allocation, "get_last_loc"), (allocation, "assign_req_to_token_pool_func")]
+    if is_npu():
+        # Patch the names resolved by the NPU reserve-extend path at call time.
+        from sglang.srt.hardware_backend.npu.dsv4 import dsv4_allocator
+
+        alloc_hooks.extend([(dsv4_allocator, "alloc_paged_token_slots_extend"),
+                            (dsv4_allocator, "maybe_write_dsv4_extend")])
+    for module, name in alloc_hooks:
+        setattr(module, name, time_call(getattr(module, name), name, scope="in_spec_alloc"))
     dflash_info_v2.alloc_for_spec_decode = alloc
     SchedulerDPAttnAdapter.maybe_prepare_mlp_sync_batch = sync_phase
     scheduler.get_next_batch_to_run = select
@@ -199,11 +223,12 @@ def measured_scheduler(*args, **kwargs):
                 with tmp.open("w", newline="") as f:
                     writer = csv.writer(f)
                     writer.writerow(("host", "dp_rank", "forward_iter", "batch_size",
-                                     "event", "monotonic_ns", "approx_unix_ns", "kv_requested_tokens"))
+                                     "event", "monotonic_ns", "approx_unix_ns", "kv_requested_tokens",
+                                     "kv_growing_requests"))
                     for iteration, marks in timing_rows:
                         for event, ts, *count in marks:
                             writer.writerow((hostname, rank, iteration, target, event,
-                                             ts, ts + clock_offset, count[0] if count else None))
+                                             ts, ts + clock_offset, *(count or (None, None))))
                 tmp.replace(timing_path)
             pending = path.with_suffix(".partial")
             pending.write_text(json.dumps(samples))
