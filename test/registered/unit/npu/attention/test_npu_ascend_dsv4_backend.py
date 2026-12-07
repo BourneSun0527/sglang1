@@ -94,11 +94,18 @@ _BACKEND_INDEXER_OPS = (
 class TestVerifyMetadataStream(unittest.TestCase):
     def test_fork_verify_metadata_after_window_refresh(self):
         backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
-        batch = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+        backend._dsv4_graph_tokens_per_req = 1
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            positions=torch.tensor([11, 0], dtype=torch.int64),
+            out_cache_loc=torch.tensor([511, -1], dtype=torch.int32),
+        )
         fm = backend.forward_metadata = SimpleNamespace(
             dsv41_verify_metadata_in_graph=True,
             dsv41_verify_metadata_multi_stream=True,
             request_window_layout=object(),
+            seqused=torch.tensor([1, 0], dtype=torch.int32),
+            actual_seq_lengths_kv=torch.tensor([12, 1], dtype=torch.int32),
         )
         controller = backend.request_window_controller = MagicMock()
         npu = MagicMock()
@@ -115,47 +122,65 @@ class TestVerifyMetadataStream(unittest.TestCase):
                 "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.is_npu_arch35",
                 return_value=True,
             ),
-            patch.object(
-                backend, "_build_in_graph_verify_attention_metadata"
-            ) as build_attn,
-            patch.object(
-                backend, "_build_in_graph_verify_index_metadata"
-            ) as build_index,
+            patch.object(backend, "_write_dsv41_verify_rows") as write_rows,
+            patch.object(backend, "_dsv41_attention_kernel_metadata") as build_attn,
+            patch.object(backend, "_refresh_graph_dsv41_index_page_tables") as index_pages,
+            patch.object(backend, "_dsv41_index_kernel_metadata") as build_index,
         ):
             calls = MagicMock()
             calls.attach_mock(controller.refresh_graph_in_graph, "refresh_window")
             calls.attach_mock(side, "side")
+            side.attach_mock(write_rows, "write_rows")
             side.attach_mock(build_attn, "build_attention")
+            side.attach_mock(index_pages, "expand_index_pages")
             side.attach_mock(build_index, "build_index")
             backend.init_forward_metadata_in_graph(batch)
             self.assertEqual(
-                calls.mock_calls,
+                [name for name, _, _ in calls.mock_calls],
                 [
-                    mock_call.refresh_window(fm.request_window_layout, batch),
-                    mock_call.side.wait_stream(current),
-                    mock_call.side.build_attention(batch),
-                    mock_call.side.record_event(),
-                    mock_call.side.build_index(batch),
-                    mock_call.side.record_event(),
+                    "refresh_window",
+                    "side.wait_stream",
+                    "side.write_rows",
+                    "side.build_attention",
+                    "side.record_event",
+                    "side.expand_index_pages",
+                    "side.build_index",
+                    "side.record_event",
                 ],
             )
+            side.wait_stream.assert_called_once_with(current)
+            self.assertEqual(build_index.call_args.kwargs["kv_lens"].tolist(), [12, 0])
             current.wait_event.assert_not_called()
             backend._join_verify_attention_metadata()
             backend._join_verify_attention_metadata()
-            current.wait_event.assert_called_once_with(attention_ready)
+            backend.join_verify_index_metadata()
+            backend.join_verify_index_metadata()
+            self.assertEqual(
+                current.wait_event.call_args_list,
+                [mock_call(attention_ready), mock_call(index_ready)],
+            )
+
+            # An index-first or unused fork only needs the later event.
             current.wait_event.reset_mock()
+            side.record_event.side_effect = [attention_ready, index_ready]
+            backend.init_forward_metadata_in_graph(batch)
             backend.join_verify_index_metadata()
-            backend.join_verify_index_metadata()
+            backend._join_verify_attention_metadata()
             current.wait_event.assert_called_once_with(index_ready)
 
+            calls.reset_mock()
             fm.dsv41_verify_metadata_multi_stream = False
-            side.wait_stream.reset_mock()
-            build_attn.reset_mock()
-            build_index.reset_mock()
             backend.init_forward_metadata_in_graph(batch)
-            side.wait_stream.assert_not_called()
-            build_attn.assert_called_once_with(batch)
-            build_index.assert_called_once_with(batch)
+            self.assertEqual(
+                [name for name, _, _ in calls.mock_calls],
+                [
+                    "refresh_window",
+                    "side.write_rows",
+                    "side.build_attention",
+                    "side.expand_index_pages",
+                    "side.build_index",
+                ],
+            )
 
 
 class TestVerifyCompressPositions(unittest.TestCase):

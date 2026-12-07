@@ -5693,19 +5693,10 @@ class DeepseekV4Model(nn.Module):
                     hidden_states, prev_residual, prev_post, prev_comb
                 )
 
-        if (
-            _is_npu
-            and forward_batch.forward_mode.is_target_verify()
-            and envs.SGLANG_NPU_DSV41_VERIFY_METADATA_MULTI_STREAM.get()
+        if _is_npu and getattr(
+            attn_backend.forward_metadata, "dsv41_verify_metadata_multi_stream", False
         ):
-            attn_backend = get_attn_backend()
-            if getattr(
-                attn_backend.forward_metadata,
-                "dsv41_verify_metadata_multi_stream",
-                False,
-            ):
-                # Close the captured fork if this configuration has no indexer.
-                attn_backend.join_verify_index_metadata()
+            attn_backend.join_verify_index_metadata()
 
         if not self.pp_group.is_last_rank:
             # Flatten 3D mHC tensor for PP IPC.

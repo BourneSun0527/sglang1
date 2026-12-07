@@ -72,6 +72,31 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _dsv41_is_capturing() -> bool:
+    """Whether the current stream is inside a graph capture (CUDA or NPU)."""
+    if torch.cuda.is_available():
+        return torch.cuda.is_current_stream_capturing()
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        try:
+            return torch.npu.is_current_stream_capturing()
+        except Exception:
+            return False
+    return False
+
+
+def _dsv41_fused_attn_meta(t: torch.Tensor) -> bool:
+    """Whether to build the FlashMLA window/cmp lengths with the fused kernel.
+
+    Kept out of graph capture: the captured graph must hold the recordable
+    PyTorch chain, and the eager path is where the host op count matters.
+    """
+    return (
+        t.device.type == "npu"
+        and envs.SGLANG_NPU_DSV41_FUSED_ATTN_META.get()
+        and not _dsv41_is_capturing()
+    )
+
+
 # Ascend 950 kv-quant KV layout: nope is quantized in groups of 64 and the RoPE half is
 # stored unquantized, so the kernels need both dimensions spelled out.
 _NPU_ARCH35_KV_ROPE_HEAD_DIM = 64
@@ -1607,7 +1632,6 @@ class LowRatioCompressAscendBackendMixin:
         """Runs on every ratio 1/2 layer before its attention."""
         if forward_batch.forward_mode.is_idle():
             return
-        self._join_verify_attention_metadata()
         if forward_batch.encoder_swa_replay:
             run_compressor = False
         if layer.layer_id == self.tail_source_kv_layer_id:
@@ -1768,6 +1792,9 @@ class LowRatioCompressAscendBackendMixin:
         freqs_cis = layer.freqs_cis
         table = Dsv4NpuRoPE.for_freqs(freqs_cis, getattr(layer, "rotary_emb", None))
         rope_dim = freqs_cis.shape[-1] * 2
+        # Projection and normalization use the replay inputs. The RoPE
+        # positions and compressed write slots come from the metadata stream.
+        self._join_verify_attention_metadata()
         cos, sin = table.get_cos_sin(
             getattr(fm, f"positions_cmp_padding_c{ratio}"),
             kv.dtype,
@@ -2113,7 +2140,6 @@ class LowRatioCompressAscendBackendMixin:
             )
         seqused_k = (kv_lens // ratio).to(torch.int32)
         cmp_residual_k = None if ratio == 1 else (kv_lens % ratio).to(torch.int32)
-        block_table = page_table.to(torch.int32)
         self.join_verify_index_metadata()
         result = _ds41_ops().quant_lightning_indexer_dsl(
             q=q_packed,
@@ -2126,7 +2152,7 @@ class LowRatioCompressAscendBackendMixin:
             seqused_q=None,
             seqused_k=seqused_k,
             cmp_residual_k=cmp_residual_k,
-            block_table=block_table,
+            block_table=page_table.to(torch.int32),
             output_idx_offset=None,
             metadata=metadata,
             topk=topk,
@@ -2218,7 +2244,6 @@ class LowRatioCompressAscendBackendMixin:
         topk = self._dsv4_index_topk
         pool = self.token_to_kv_pool
         seqused_k = (self._dsv41_qli_kv_lens(forward_batch) // ratio).to(torch.int32)
-        block_table = page_table.to(torch.int32)
         self.join_verify_index_metadata()
         indices, _ = _ds41_ops().quant_sparse_lightning_indexer_dsl(
             q=q_packed,
@@ -2235,7 +2260,7 @@ class LowRatioCompressAscendBackendMixin:
             # Only mask_mode=3 with cmp_ratio != 1 needs it; consumers are
             # ratio-1 layers.
             cmp_residual_k=None,
-            block_table=block_table,
+            block_table=page_table.to(torch.int32),
             output_idx_offset=None,
             metadata=metadata,
             topk=topk,
@@ -2588,6 +2613,18 @@ class LowRatioCompressAscendBackendMixin:
                 f"positions={t}"
             )
         topk = int(indices.shape[-1])
+        if _dsv41_fused_attn_meta(positions):
+            from sglang.kernels.ops.kvcache.dsv41_attn_meta import fill_window
+
+            fill_window(
+                positions,
+                floor,
+                live_mask,
+                indices.view(-1, topk),
+                lengths.view(-1),
+                topk,
+            )
+            return
         offsets = torch.arange(topk, dtype=positions.dtype, device=positions.device)
         valid_len = torch.clamp(positions + 1, max=topk)
         window_start = positions - valid_len + 1
@@ -2642,6 +2679,17 @@ class LowRatioCompressAscendBackendMixin:
                 "DSV4.1 compressed length capacity mismatch: "
                 f"dst={tuple(dst.shape)} positions={positions.numel()}"
             )
+        if _dsv41_fused_attn_meta(positions):
+            from sglang.kernels.ops.kvcache.dsv41_attn_meta import fill_cmp
+
+            fill_cmp(
+                positions,
+                live_mask,
+                dst.view(-1),
+                int(ratio),
+                int(self._dsv4_index_topk),
+            )
+            return
         lens = ((positions + 1) // ratio).clamp_max(int(self._dsv4_index_topk))
         if live_mask is not None:
             lens = torch.where(live_mask, lens, torch.zeros_like(lens))
@@ -3963,6 +4011,9 @@ class DeepseekV4AscendAttnBackend(
     LowRatioCompressAscendBackendMixin,
 ):
     _window_in_graph = False
+    _verify_metadata_stream = None
+    _verify_attention_ready = None
+    _verify_index_ready = None
     _DSV4_CP_LOCAL_FIELDS = (
         "actual_seq_lengths_q",
         "actual_seq_lengths_q_pa",
@@ -4935,13 +4986,13 @@ class DeepseekV4AscendAttnBackend(
             fm.seqused,
             self._dsv4_graph_tokens_per_req,
         )
-        self._refresh_graph_dsv41_index_page_tables(fm)
         self._dsv41_attention_kernel_metadata(forward_batch)
 
     def _build_in_graph_verify_index_metadata(
         self, forward_batch: ForwardBatch
     ) -> None:
         fm = self.forward_metadata
+        self._refresh_graph_dsv41_index_page_tables(fm)
         # QLI needs unclamped final lengths, including zero for idle rows.
         kv_lens = fm.actual_seq_lengths_kv.masked_fill(fm.seqused == 0, 0)
         self._dsv41_index_kernel_metadata(forward_batch, kv_lens=kv_lens)
@@ -4950,31 +5001,32 @@ class DeepseekV4AscendAttnBackend(
         # The write slots and window metadata are ready here. Fork before the
         # model starts so embedding and RoPE setup also overlap the build.
         current = torch.npu.current_stream()
-        stream = getattr(self, "_npu_verify_metadata_stream", None)
+        stream = self._verify_metadata_stream
         if stream is None:
             # Rehearsal initializes this handle before real graph capture.
-            stream = self._npu_verify_metadata_stream = torch.npu.Stream()
+            stream = self._verify_metadata_stream = torch.npu.Stream()
         stream.wait_stream(current)
         with torch.npu.stream(stream):
             self._build_in_graph_verify_attention_metadata(forward_batch)
-            self._npu_verify_attention_metadata_ready_event = stream.record_event()
-            # QLI/QSLI uses the replay metadata already ready on this stream.
+            self._verify_attention_ready = stream.record_event()
             self._build_in_graph_verify_index_metadata(forward_batch)
-            self._npu_verify_index_metadata_ready_event = stream.record_event()
+            self._verify_index_ready = stream.record_event()
 
     def _join_verify_attention_metadata(self) -> None:
-        """Finish the row metadata before the first compressor or attention."""
-        event = getattr(self, "_npu_verify_attention_metadata_ready_event", None)
+        """Wait before the first read of compression or attention metadata."""
+        event = self._verify_attention_ready
         if event is not None:
             torch.npu.current_stream().wait_event(event)
-            self._npu_verify_attention_metadata_ready_event = None
+            self._verify_attention_ready = None
 
     def join_verify_index_metadata(self) -> None:
-        """Wait for the dispatch tables just before the first indexer reads them."""
-        event = getattr(self, "_npu_verify_index_metadata_ready_event", None)
+        """Wait for the index page and dispatch tables, or close an unused fork."""
+        event = self._verify_index_ready
         if event is not None:
             torch.npu.current_stream().wait_event(event)
-            self._npu_verify_index_metadata_ready_event = None
+            self._verify_index_ready = None
+            # Both events were recorded on the same stream, with index last.
+            self._verify_attention_ready = None
 
     def _init_dsv4_graph_metadata(
         self,
@@ -6908,7 +6960,6 @@ class DeepseekV4AscendAttnBackend(
         # idle ranks only feed the MoE collectives; skip attn + store_cache and return zeros
         if forward_batch.forward_mode.is_idle():
             return torch.zeros_like(q)
-        self._join_verify_attention_metadata()
         # The full extend and the decoder tail build separate window layouts;
         # bind the one this layer's metadata addresses before any SWA access.
         self._activate_request_window()
@@ -6918,6 +6969,7 @@ class DeepseekV4AscendAttnBackend(
                 layer_id=layer.layer_id, swa_k=k, forward_batch=forward_batch
             )
         if self._dsv4_has_low_ratio:
+            self._join_verify_attention_metadata()
             # V4.1 runs every ratio through the low-ratio body (A5 FlashMLA /
             # A3 SMLA): both sides are explicit sparse indices, ratio 0 included.
             result = self._forward_low_ratio_attention(

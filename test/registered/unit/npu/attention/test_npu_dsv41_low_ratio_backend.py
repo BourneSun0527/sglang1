@@ -1407,6 +1407,11 @@ class TestIndexerRopeSource(unittest.TestCase):
         seen = {}
         sentinel = torch.zeros(8, 2)
         join_index_metadata = MagicMock()
+        page_table = torch.zeros((1, 2), dtype=torch.int32)
+
+        def cast_page_table(dtype):
+            join_index_metadata.assert_called_once_with()
+            return page_table.to(dtype)
 
         class _RopeStub:
             def __init__(self, freqs_cis, rotary_emb=None):
@@ -1440,7 +1445,7 @@ class TestIndexerRopeSource(unittest.TestCase):
         backend.forward_metadata = SimpleNamespace(
             actual_seq_lengths_q_pa=torch.arange(0, 2, dtype=torch.int32),
             **{
-                f"c{ratio}_index_page_table": torch.zeros((1, 2), dtype=torch.int32),
+                f"c{ratio}_index_page_table": SimpleNamespace(to=cast_page_table),
                 "kernel_metadata": {
                     f"c{ratio}a_qli_metadata": torch.zeros(1024, dtype=torch.int32)
                 },
