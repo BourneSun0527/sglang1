@@ -10,14 +10,15 @@ from sglang.test.ci.ci_register import register_npu_ci
 register_npu_ci(est_time=10, suite="extra-a-test-npu")
 
 
-@pytest.mark.parametrize("width,replay", [(4, True), (5, False)])
-def test_dspark_verify_window_assigns_slots_positions_and_anchor(width, replay):
+@pytest.mark.parametrize("width,row_padding", [(4, 0), (5, 16)])
+def test_dspark_verify_window_assigns_slots_positions_and_anchor(width, row_padding):
     if not is_ascend_950():
         pytest.skip("requires Ascend 950")
 
     batch, pool_len = 8, 131_200
-    table = torch.arange(2 * batch * pool_len, dtype=torch.int32, device="npu")
-    table = table.reshape(2 * batch, pool_len)
+    row_stride = pool_len + row_padding
+    table = torch.arange(2 * batch * row_stride, dtype=torch.int32, device="npu")
+    table = table.view(2 * batch, row_stride)[:, :pool_len]
     requests = torch.arange(batch, device="npu", dtype=torch.int64) * 2 + 1
     starts = 130_992 + requests
     bonus = 100 + requests
@@ -53,7 +54,7 @@ def test_dspark_verify_window_assigns_slots_positions_and_anchor(width, replay):
         side_effect=AssertionError("expected fused NPU dispatch"),
     ):
         verify(run())
-        if replay:
+        if width == 4:
             graph = torch.npu.NPUGraph()
             torch.npu.synchronize()
             with torch.npu.graph(graph):

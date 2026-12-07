@@ -552,7 +552,7 @@ def assign_extend_cache_locs_uniform(
     req_to_token,
     start_offset,
     out_cache_loc,
-    pool_len: tl.constexpr,
+    token_table_row_stride: tl.constexpr,
     draft_token_num: tl.constexpr,
     full_v2p=None,
     swa_v2p=None,
@@ -573,7 +573,9 @@ def assign_extend_cache_locs_uniform(
     BLOCK_SIZE: tl.constexpr = 64
     pid = tl.program_id(axis=0)
     kv_start = tl.load(start_offset + pid)
-    token_pool = req_to_token + tl.load(req_pool_indices + pid) * pool_len
+    token_pool = (
+        req_to_token + tl.load(req_pool_indices + pid) * token_table_row_stride
+    )
     out_cache_ptr = out_cache_loc + pid * draft_token_num
     if anchor_out is not None:
         tl.store(anchor_out + pid * anchor_stride, tl.load(anchor_src + pid))
@@ -644,10 +646,11 @@ def assign_extend_cache_locs_uniform_func(
             and swa_out.is_contiguous()
             and swa_v2p.is_contiguous()
         )
-    # DSpark supplies both outputs when prepare-inputs-once is enabled.
-    # The NPU allocator contract still expects int32 virtual locs.
-    fuse_npu = (
+    # The NPU path only gathers virtual slots. Positions are dense, but
+    # the token table and anchor output may have padding between rows.
+    fuse_npu_inputs = (
         _is_npu
+        and batch_size > 0
         and full_v2p is None
         and positions_out is not None
         and anchor_out is not None
@@ -655,14 +658,14 @@ def assign_extend_cache_locs_uniform_func(
         and anchor_src.is_contiguous()
         and req_pool_indices.is_contiguous()
         and start_offset.is_contiguous()
-        and req_to_token.is_contiguous()
+        and req_to_token.stride(1) == 1
         and positions_out.is_contiguous()
         and is_ascend_950()
     )
-    if _is_cuda or _is_hip or _is_musa or _is_xpu or fuse_npu:
+    if _is_cuda or _is_hip or _is_musa or _is_xpu or fuse_npu_inputs:
         out_cache_loc = torch.empty(
             (batch_size * draft_token_num,),
-            dtype=torch.int32 if fuse_npu else torch.int64,
+            dtype=torch.int32 if fuse_npu_inputs else torch.int64,
             device=device,
         )
         assign_extend_cache_locs_uniform[(batch_size,)](
@@ -670,7 +673,7 @@ def assign_extend_cache_locs_uniform_func(
             req_to_token,
             start_offset,
             out_cache_loc,
-            req_to_token.shape[1],
+            req_to_token.stride(0),
             draft_token_num,
             full_v2p=full_v2p,
             swa_v2p=swa_v2p,
