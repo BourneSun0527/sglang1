@@ -671,7 +671,6 @@ class CompressorAscendBackendMixin:
     ) -> None:
         if forward_batch.forward_mode.is_idle():
             return
-        self._join_verify_attention_metadata()
         compressor(x, forward_batch)
 
     # The NPU fused compressor writes c4/indexer payloads identically.
@@ -4024,8 +4023,6 @@ class DeepseekV4AscendAttnBackend(
 ):
     _window_in_graph = False
     _verify_metadata_stream = None
-    _verify_attention_ready = None
-    _verify_index_ready = None
     _DSV4_CP_LOCAL_FIELDS = (
         "actual_seq_lengths_q",
         "actual_seq_lengths_q_pa",
@@ -4953,6 +4950,9 @@ class DeepseekV4AscendAttnBackend(
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         fm = self.forward_metadata
+        verify_in_graph = getattr(fm, "dsv41_verify_metadata_in_graph", False)
+        if verify_in_graph:
+            fm.dsv41_verify_metadata_events = None
         controller = self.request_window_controller
         layout = getattr(fm, "request_window_layout", None)
         window_in_graph = (
@@ -4968,7 +4968,7 @@ class DeepseekV4AscendAttnBackend(
         if window_in_graph:
             controller.refresh_graph_in_graph(layout, forward_batch)
 
-        if getattr(fm, "dsv41_verify_metadata_in_graph", False):
+        if verify_in_graph:
             if fm.dsv41_verify_metadata_multi_stream:
                 self._launch_verify_metadata_stream(forward_batch)
             else:
@@ -5019,8 +5019,11 @@ class DeepseekV4AscendAttnBackend(
         self._dsv41_index_kernel_metadata(forward_batch, kv_lens=kv_lens)
 
     def _launch_verify_metadata_stream(self, forward_batch: ForwardBatch) -> None:
-        # The write slots and window metadata are ready here. Fork before the
-        # model starts so embedding and RoPE setup also overlap the build.
+        # Scheduler-owned pool mappings are read while staging the page tables
+        # and refreshing the request window on the caller's stream. The side
+        # stream reads only graph-owned snapshots, so it can run past the
+        # scheduler's shared-read-done marker.
+        fm = self.forward_metadata
         current = torch.npu.current_stream()
         stream = self._verify_metadata_stream
         if stream is None:
@@ -5029,25 +5032,35 @@ class DeepseekV4AscendAttnBackend(
         stream.wait_stream(current)
         with torch.npu.stream(stream):
             self._build_in_graph_verify_attention_metadata(forward_batch)
-            self._verify_attention_ready = stream.record_event()
+            attention_ready = stream.record_event()
             self._build_in_graph_verify_index_metadata(forward_batch)
-            self._verify_index_ready = stream.record_event()
+            index_ready = stream.record_event()
+        # Publish the pair only after both builders finish recording.
+        fm.dsv41_verify_metadata_events = (attention_ready, index_ready)
 
     def _join_verify_attention_metadata(self) -> None:
         """Wait before the first read of compression or attention metadata."""
-        event = self._verify_attention_ready
-        if event is not None:
-            torch.npu.current_stream().wait_event(event)
-            self._verify_attention_ready = None
+        fm = self.forward_metadata
+        events = getattr(fm, "dsv41_verify_metadata_events", None)
+        if events is not None:
+            attention_ready, index_ready = events
+            if attention_ready is not None:
+                torch.npu.current_stream().wait_event(attention_ready)
+                fm.dsv41_verify_metadata_events = (None, index_ready)
 
     def join_verify_index_metadata(self) -> None:
         """Wait for the index page and dispatch tables, or close an unused fork."""
-        event = self._verify_index_ready
-        if event is not None:
-            torch.npu.current_stream().wait_event(event)
-            self._verify_index_ready = None
-            # Both events were recorded on the same stream, with index last.
-            self._verify_attention_ready = None
+        fm = self.forward_metadata
+        events = getattr(fm, "dsv41_verify_metadata_events", None)
+        if events is not None:
+            # The later event also covers completion of the attention metadata.
+            _, index_ready = events
+            torch.npu.current_stream().wait_event(index_ready)
+            fm.dsv41_verify_metadata_events = None
+
+    def discard_verify_metadata_events(self) -> None:
+        """Release capture-local event handles after a failed forward."""
+        self.forward_metadata.dsv41_verify_metadata_events = None
 
     def _init_dsv4_graph_metadata(
         self,

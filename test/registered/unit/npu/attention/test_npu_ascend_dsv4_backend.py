@@ -92,6 +92,43 @@ _BACKEND_INDEXER_OPS = (
 
 
 class TestVerifyMetadataStream(unittest.TestCase):
+    def test_failed_metadata_build_discards_pending_events(self):
+        backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
+        batch = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+        backend.forward_metadata = SimpleNamespace(
+            dsv41_verify_metadata_in_graph=True,
+            dsv41_verify_metadata_multi_stream=True,
+            dsv41_verify_metadata_events=(object(), object()),
+        )
+        backend.request_window_controller = None
+        npu = MagicMock()
+        npu.stream.return_value = nullcontext()
+        with (
+            patch.object(torch, "npu", npu, create=True),
+            patch.object(backend, "_build_in_graph_verify_attention_metadata"),
+            patch.object(
+                backend,
+                "_build_in_graph_verify_index_metadata",
+                side_effect=RuntimeError("capture failed"),
+            ) as build_index,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "capture failed"):
+                backend.init_forward_metadata_in_graph(batch)
+            self.assertIsNone(backend.forward_metadata.dsv41_verify_metadata_events)
+            backend._join_verify_attention_metadata()
+            backend.join_verify_index_metadata()
+            npu.current_stream.return_value.wait_event.assert_not_called()
+
+            build_index.side_effect = None
+            side = npu.Stream.return_value
+            attention_ready, index_ready = object(), object()
+            side.record_event.side_effect = [attention_ready, index_ready]
+            backend.init_forward_metadata_in_graph(batch)
+            backend.join_verify_index_metadata()
+            npu.current_stream.return_value.wait_event.assert_called_once_with(
+                index_ready
+            )
+
     def test_fork_verify_metadata_after_window_refresh(self):
         backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
         backend._dsv4_graph_tokens_per_req = 1

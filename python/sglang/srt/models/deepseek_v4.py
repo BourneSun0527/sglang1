@@ -5489,6 +5489,16 @@ class DeepseekV4Model(nn.Module):
                 return self._forward_impl(
                     input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
                 )
+        except Exception:
+            if _is_npu and forward_batch.forward_mode.is_target_verify():
+                attn_backend = get_attn_backend()
+                if getattr(
+                    attn_backend.forward_metadata,
+                    "dsv41_verify_metadata_multi_stream",
+                    False,
+                ):
+                    attn_backend.discard_verify_metadata_events()
+            raise
         finally:
             residual_batch.clear(forward_batch)
 
