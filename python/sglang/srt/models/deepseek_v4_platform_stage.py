@@ -585,22 +585,33 @@ class NonCudaDSparkMixin(NonCudaDecoderMixin):
         forward_batch: ForwardBatch,
         prev_pre: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        # The draft stages run the plain four steps: no fused post, no seams, so
-        # they need nothing from `bind_next` and never hand anything forward.
+        state = self.forward_with_mhc_state(
+            positions, mhc.HcState(hidden_states, prev_pre), forward_batch, None
+        )
+        return state.residual, state.pre
+
+    def forward_with_mhc_state(
+        self,
+        positions: torch.Tensor,
+        attn_state: mhc.HcState,
+        forward_batch: ForwardBatch,
+        next_attention: Optional[mhc.HcNextBoundary],
+    ) -> mhc.HcState:
         assert self.attn_hc is not None and self.ffn_hc is not None
+        hidden_states = attn_state.residual
         stats_stream = None
         if mhc.use_stats_stream(self.hc_cfg, forward_batch, hidden_states):
             stats_stream = self.hc_stats_stream
 
         residual = hidden_states
         mhc.fork_stats_stream(stats_stream)
-        attn_state = mhc.HcState(hidden_states, prev_pre)
         x = mhc.combine(self.attn_hc, attn_state)
         with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
             x = self.self_attn(positions, x, forward_batch)
         attn_pre, attn_post, attn_comb = mhc.mix_stats_from_state(
             self.attn_hc, hidden_states, attn_state, stats_stream
         )
+        attn_state.release()
         if stats_stream is not None:
             torch.cuda.current_stream().wait_stream(stats_stream)
         hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
@@ -615,8 +626,18 @@ class NonCudaDSparkMixin(NonCudaDecoderMixin):
         )
         if stats_stream is not None:
             torch.cuda.current_stream().wait_stream(stats_stream)
+        if next_attention is not None:
+            return mhc.run_moe_post(
+                self.ffn_hc,
+                x,
+                residual,
+                stats_stream=None,
+                next=next_attention,
+                world_size=self.mlp.tp_size,
+                precomputed=(ffn_pre, ffn_post, ffn_comb),
+            )
         hidden_states = self.hc_post(x, residual, ffn_post, ffn_comb)
-        return hidden_states, ffn_pre
+        return mhc.HcState(hidden_states, ffn_pre)
 
     def _run_ffn(self, x: torch.Tensor, forward_batch: ForwardBatch) -> torch.Tensor:
         shape = x.shape
