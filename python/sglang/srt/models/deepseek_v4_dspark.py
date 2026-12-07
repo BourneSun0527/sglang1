@@ -870,6 +870,24 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         # ring loc (state_slot * ring + pos % ring, -1 for uncommitted) so the
         # store just needs to target the bf16 ring instead of the fp8 flashmla
         # buffer. Same swa_loc/positions contract either way.
+        if not is_unified_kv_triton():
+            fused = getattr(
+                pool, "set_swa_key_buffer_radix_fused_norm_rope_stacked", None
+            )
+            if fused is not None:
+                stages = list(self.stages)
+                if fused(
+                    layer_ids=[stage.self_attn.layer_id for stage in stages],
+                    swa_loc=swa_loc,
+                    kvs=list(kvs),
+                    kv_weights=[
+                        stage.self_attn.kv_norm.weight.data for stage in stages
+                    ],
+                    eps_list=[stage.self_attn.eps for stage in stages],
+                    freqs_cis_list=[stage.self_attn.freqs_cis for stage in stages],
+                    positions=positions,
+                ):
+                    return
         store_kv = (
             pool.set_unified_key_buffer_radix_fused_norm_rope
             if is_unified_kv_triton()
