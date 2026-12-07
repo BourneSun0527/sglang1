@@ -2284,6 +2284,10 @@ class Envs:
     # compressed top-k lengths with one Triton kernel each instead of the
     # maximum/arange/full/lt/where/copy chain rebuilt every decode/verify step.
     SGLANG_NPU_DSV41_FUSED_ATTN_META = EnvBool(True)
+    # DeepSeek-V4.1 DSpark commit: fuse the three draft stages' RMSNorm + RoPE +
+    # dead-row sink into one Triton kernel before the per-layer V4 FP8 store.
+    # The eager path launches norm/rope/sink for each stage every verify step.
+    SGLANG_NPU_DSV41_FUSED_COMMIT_KV = EnvBool(True)
     # DeepSeek-V4.1 bounded-replay tail: the tail runs no compressor (the source
     # layer's compressed KV / index K is written before the tail starts), so the
     # ratio row compaction that only feeds the compress kernels is dead work.

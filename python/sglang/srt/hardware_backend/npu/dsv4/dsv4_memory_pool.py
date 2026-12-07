@@ -1264,6 +1264,120 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             kv_out,
         )
 
+    def set_swa_key_buffer_radix_fused_norm_rope_stacked(
+        self,
+        *,
+        layer_ids: List[int],
+        swa_loc: torch.Tensor,
+        kvs: List[torch.Tensor],
+        kv_weights: List[torch.Tensor],
+        eps_list: List[float],
+        freqs_cis_list: List[torch.Tensor],
+        positions: torch.Tensor,
+    ) -> bool:
+        """Fuse the three DSpark draft stages' norm + rope + sink into one
+        Triton launch before the per-layer V4 FP8 store.
+
+        Returns False when the pool or inputs do not match the fast path; the
+        caller then runs the eager per-stage chain.
+        """
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+            is_unified_kv_triton,
+        )
+
+        if not envs.SGLANG_NPU_DSV41_FUSED_COMMIT_KV.get():
+            return False
+        if is_unified_kv_triton() or not is_npu_arch35():
+            return False
+        if self.request_window is not None or self.swa_req_ring_size is None:
+            return False
+        pool = self.swa_kv_pool
+        if pool is None or pool.layout is not NPUDSV4KVLayout.V4_FP8:
+            return False
+        if len(kvs) != 3 or len(layer_ids) != 3:
+            return False
+        if any(e != eps_list[0] for e in eps_list):
+            return False
+        rows = int(kvs[0].shape[0])
+        if rows == 0:
+            return True
+        if any(
+            kv.ndim != 2
+            or kv.shape[0] != rows
+            or kv.shape[1] != 512
+            or kv.dtype != torch.bfloat16
+            for kv in kvs
+        ):
+            return False
+        if swa_loc.numel() != rows or positions.numel() != rows:
+            return False
+
+        from sglang.kernels.ops.kvcache.dsv41_commit_kv import commit_kv_norm_rope
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
+
+        stacked = torch.stack(kvs, dim=1)
+        _, rstd = torch_npu.npu_rms_norm(stacked, kv_weights[0], eps_list[0])
+
+        cos_list: List[torch.Tensor] = []
+        sin_list: List[torch.Tensor] = []
+        rope_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        for freqs_cis in freqs_cis_list:
+            key = id(freqs_cis)
+            entry = rope_cache.get(key)
+            if entry is None:
+                cos, sin = Dsv4NpuRoPE.for_freqs(freqs_cis).get_cos_sin(
+                    positions,
+                    torch.bfloat16,
+                    view_4d=True,
+                    allow_build=True,
+                    cache_dtype=torch.float32,
+                )
+                entry = (cos.reshape(rows, -1), sin.reshape(rows, -1))
+                rope_cache[key] = entry
+            cos_list.append(entry[0])
+            sin_list.append(entry[1])
+
+        scratch = getattr(self, "_commit_kv_scratch", None)
+        if (
+            scratch is None
+            or scratch.shape[1] < rows
+            or scratch.device != stacked.device
+        ):
+            scratch = torch.empty(
+                (3, rows, 512), dtype=torch.bfloat16, device=stacked.device
+            )
+            self._commit_kv_scratch = scratch
+        slot_out = getattr(self, "_commit_kv_slot_out", None)
+        if (
+            slot_out is None
+            or slot_out.shape[1] < rows
+            or slot_out.device != stacked.device
+        ):
+            slot_out = torch.empty(
+                (3, rows), dtype=torch.int32, device=stacked.device
+            )
+            self._commit_kv_slot_out = slot_out
+
+        commit_kv_norm_rope(
+            stacked,
+            rstd,
+            kv_weights,
+            cos_list,
+            sin_list,
+            [swa_loc, swa_loc, swa_loc],
+            [scratch[0], scratch[1], scratch[2]],
+            [slot_out[0], slot_out[1], slot_out[2]],
+            int(pool.size),
+            rows,
+        )
+        for i, layer_id in enumerate(layer_ids):
+            buf = pool.kv_buffer[self._swa_local_layer_id(layer_id)]
+            self._write_arch35_packed_kv(
+                buf=buf, loc=slot_out[i], cache=scratch[i]
+            )
+        return True
+
     def set_compress_buffer(
         self,
         layer_id: int,
