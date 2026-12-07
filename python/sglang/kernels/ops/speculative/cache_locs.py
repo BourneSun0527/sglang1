@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 from typing import Optional
 
@@ -26,6 +27,11 @@ _is_xpu = is_xpu()
 
 if _is_npu:
     from sglang.srt.hardware_backend.npu.utils import is_ascend_950
+
+
+@functools.lru_cache(maxsize=1)
+def _is_ascend_950() -> bool:
+    return _is_npu and is_ascend_950()
 
 
 if _is_cpu:
@@ -574,7 +580,8 @@ def assign_extend_cache_locs_uniform(
     pid = tl.program_id(axis=0)
     kv_start = tl.load(start_offset + pid)
     token_pool = (
-        req_to_token + tl.load(req_pool_indices + pid) * token_table_row_stride
+        req_to_token
+        + tl.load(req_pool_indices + pid).to(tl.int64) * token_table_row_stride
     )
     out_cache_ptr = out_cache_loc + pid * draft_token_num
     if anchor_out is not None:
@@ -655,12 +662,17 @@ def assign_extend_cache_locs_uniform_func(
         and positions_out is not None
         and anchor_out is not None
         and anchor_src is not None
-        and anchor_src.is_contiguous()
+        and req_to_token.ndim == 2
+        and req_to_token.dtype == torch.int32
+        and req_to_token.stride(1) == 1
         and req_pool_indices.is_contiguous()
         and start_offset.is_contiguous()
-        and req_to_token.stride(1) == 1
         and positions_out.is_contiguous()
-        and is_ascend_950()
+        and positions_out.dtype == torch.int64
+        and anchor_src.is_contiguous()
+        and anchor_out.ndim == 2
+        and anchor_src.dtype == anchor_out.dtype
+        and _is_ascend_950()
     )
     if _is_cuda or _is_hip or _is_musa or _is_xpu or fuse_npu_inputs:
         out_cache_loc = torch.empty(

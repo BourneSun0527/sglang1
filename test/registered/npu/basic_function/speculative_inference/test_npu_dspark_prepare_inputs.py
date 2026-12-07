@@ -63,3 +63,79 @@ def test_dspark_verify_window_assigns_slots_positions_and_anchor(width, row_padd
             bonus.add_(29)
             graph.replay()
             verify(out)
+
+
+def test_npu_fusion_guards_fallback_on_dtype_and_caches_soc_check(monkeypatch):
+    soc_calls = 0
+
+    def fake_soc():
+        nonlocal soc_calls
+        soc_calls += 1
+        return True
+
+    fallback_calls = 0
+
+    def fake_fallback(**kwargs):
+        nonlocal fallback_calls
+        fallback_calls += 1
+        return torch.zeros(
+            kwargs["batch_size"] * kwargs["draft_token_num"], dtype=torch.int32
+        )
+
+    cache_locs._is_ascend_950.cache_clear()
+    try:
+        monkeypatch.setattr(cache_locs, "_is_npu", True)
+        monkeypatch.setattr(cache_locs, "is_ascend_950", fake_soc, raising=False)
+        monkeypatch.setattr(cache_locs, "assign_extend_cache_locs_func", fake_fallback)
+        monkeypatch.setattr(
+            cache_locs,
+            "assign_extend_cache_locs_uniform",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError("unexpected fused kernel dispatch")
+            ),
+        )
+
+        assert cache_locs._is_ascend_950() is True
+        assert cache_locs._is_ascend_950() is True
+        assert soc_calls == 1
+
+        batch, width = 2, 4
+        requests = torch.tensor([1, 3], dtype=torch.int64)
+        starts = torch.tensor([2, 4], dtype=torch.int64)
+        cases = [
+            (
+                torch.zeros((4, 16), dtype=torch.int32),
+                torch.empty((batch, width), dtype=torch.int64),
+                torch.tensor([10, 20], dtype=torch.int32),
+                torch.zeros((batch, width), dtype=torch.int64),
+            ),
+            (
+                torch.zeros((4, 16), dtype=torch.int32),
+                torch.empty((batch, width), dtype=torch.int32),
+                torch.tensor([10, 20], dtype=torch.int64),
+                torch.zeros((batch, width), dtype=torch.int64),
+            ),
+            (
+                torch.zeros((4, 16), dtype=torch.int64),
+                torch.empty((batch, width), dtype=torch.int64),
+                torch.tensor([10, 20], dtype=torch.int64),
+                torch.zeros((batch, width), dtype=torch.int64),
+            ),
+        ]
+        for table, positions, bonus, anchors in cases:
+            out = cache_locs.assign_extend_cache_locs_uniform_func(
+                requests,
+                table,
+                starts,
+                batch,
+                width,
+                torch.device("cpu"),
+                positions_out=positions,
+                anchor_src=bonus,
+                anchor_out=anchors,
+            )
+            assert out.dtype == torch.int32
+            assert torch.all(anchors[:, 0] == bonus.to(anchors.dtype))
+        assert fallback_calls == len(cases)
+    finally:
+        cache_locs._is_ascend_950.cache_clear()
