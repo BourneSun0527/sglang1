@@ -655,14 +655,13 @@ class NonCudaDSparkMixin(NonCudaDecoderMixin):
         return mhc.HcState(self.hc_post(x, residual, post, comb), pre)
 
     def _run_ffn(self, x: torch.Tensor, forward_batch: ForwardBatch) -> torch.Tensor:
-        shape = x.shape
-        # Keep the tensor object that carries the MXFP8 handoff to MegaMoE.
-        if x.ndim != 2:
-            x = x.reshape(-1, self.dim)
-        y = self._run_moe_ffn_dp_sync(
-            x, forward_batch, input_ids=None, input_ids_global=None
+        # MegaMHC attaches the MXFP8 handoff to this token-major tensor.
+        token_major = x.ndim == 2
+        rows = x if token_major else x.reshape(-1, self.dim)
+        output = self._run_moe_ffn_dp_sync(
+            rows, forward_batch, input_ids=None, input_ids_global=None
         )
-        return y.view(shape)
+        return output if token_major else output.view(x.shape)
 
 
 def forward_layer_fused_boundary(
