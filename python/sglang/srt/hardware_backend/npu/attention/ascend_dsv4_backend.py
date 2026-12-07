@@ -5799,17 +5799,20 @@ class DeepseekV4AscendAttnBackend(
         seq_lens = ctx.live_seq_lens[: ctx.raw_bs]
         req_pool_indices = ctx.forward_batch.req_pool_indices[: ctx.raw_bs]
         if self._draft_swa_ring_size is not None:
+            # The metadata graph has no CPU length mirror. Use its captured
+            # table width so page planning stays on device.
+            logical_pages = (
+                self.graph_metadata["swa_page_table"].shape[1]
+                if ctx.live_host is None
+                else self._draft_logical_pages(
+                    ctx.live_host[: ctx.raw_bs],
+                    ctx.tokens_per_bs,
+                    seq_lens=seq_lens,
+                )
+            )
             table = self._draft_ring_page_table(
                 req_pool_indices=req_pool_indices,
-                logical_pages=(
-                    self._draft_logical_pages(
-                        ctx.live_host[: ctx.raw_bs],
-                        ctx.tokens_per_bs,
-                        seq_lens=seq_lens,
-                    )
-                    if ctx.live_host is not None
-                    else self.graph_metadata["swa_page_table"].shape[1]
-                ),
+                logical_pages=logical_pages,
             )
             self._copy_page_table_into_graph("swa_page_table", table)
 
