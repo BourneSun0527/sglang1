@@ -17,6 +17,7 @@ the cycle request-bank ABI instead. There is no paged state allocator or
 
 from __future__ import annotations
 
+import logging
 from typing import List, Optional, Tuple
 
 import torch
@@ -45,6 +46,8 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
 )
 from sglang.srt.runtime_context import get_schedule
+
+logger = logging.getLogger(__name__)
 
 
 class NPUDeepSeekV4SingleKVPool(DeepSeekV4SingleKVPool):
@@ -1286,22 +1289,34 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             is_unified_kv_triton,
         )
 
+        def decide(taken: bool, reason: str) -> bool:
+            # Log once per state change instead of every verify step.
+            state = (taken, reason)
+            if getattr(self, "_commit_kv_fused_logged", None) != state:
+                self._commit_kv_fused_logged = state
+                logger.info(
+                    "DSV4.1 commit-KV fused path %s (%s)",
+                    "ON" if taken else "OFF",
+                    reason,
+                )
+            return taken
+
         if not envs.SGLANG_NPU_DSV41_FUSED_COMMIT_KV.get():
-            return False
+            return decide(False, "env SGLANG_NPU_DSV41_FUSED_COMMIT_KV=0")
         if is_unified_kv_triton() or not is_npu_arch35():
-            return False
+            return decide(False, "unified_kv or non-arch35")
         if self.request_window is not None or self.swa_req_ring_size is None:
-            return False
+            return decide(False, "no draft ring or request_window set")
         pool = self.swa_kv_pool
         if pool is None or pool.layout is not NPUDSV4KVLayout.V4_FP8:
-            return False
+            return decide(False, "swa pool is not V4_FP8")
         if len(kvs) != 3 or len(layer_ids) != 3:
-            return False
+            return decide(False, f"stage count is {len(kvs)}, expected 3")
         if any(e != eps_list[0] for e in eps_list):
-            return False
+            return decide(False, "stage eps mismatch")
         rows = int(kvs[0].shape[0])
         if rows == 0:
-            return True
+            return decide(True, "empty batch")
         if any(
             kv.ndim != 2
             or kv.shape[0] != rows
@@ -1309,9 +1324,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             or kv.dtype != torch.bfloat16
             for kv in kvs
         ):
-            return False
+            return decide(False, "stage KV shape/dtype mismatch")
         if swa_loc.numel() != rows or positions.numel() != rows:
-            return False
+            return decide(False, "slot/position length mismatch")
 
         from sglang.kernels.ops.kvcache.dsv41_commit_kv import commit_kv_norm_rope
         from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
@@ -1376,7 +1391,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             self._write_arch35_packed_kv(
                 buf=buf, loc=slot_out[i], cache=scratch[i]
             )
-        return True
+        return decide(True, f"3-stage V4_FP8 ring, rows={rows}")
 
     def set_compress_buffer(
         self,
