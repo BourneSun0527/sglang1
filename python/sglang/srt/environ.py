@@ -2257,6 +2257,11 @@ class Envs:
     # across the front layers and contends with compute for AIV cores.
     SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH = EnvBool(False)
     # Kernels and indexer
+    # Ascend A5 DSV4.1: DeepGEMM-Ascend MQA + DeepSelect, with persistent
+    # C2 blocked index K. Requires matching layouts on both PD workers.
+    SGLANG_OPT_NPU_DSV41_DEEPINFER_INDEXER = EnvBool(False)
+    # Fuse the C2 score/KV BF16 projections, then pool from FP32 outputs.
+    SGLANG_OPT_NPU_DSV41_C2_FUSED_PROJECTION = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_PRE = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)

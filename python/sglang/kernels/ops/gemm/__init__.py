@@ -10,6 +10,7 @@ from sglang.kernels.selector import _platform, get_kernel
 from sglang.kernels.spec import (
     CUDA_ONLY,
     CapabilityRequirement,
+    DeviceType,
     KernelBackend,
     KernelSpec,
     capabilities_satisfied,
@@ -382,6 +383,22 @@ __all__ = [
 
 
 # Public entry points inventoried by logical operator group (RFC #29630).
+register_kernel(
+    KernelSpec(
+        op="gemm.ascend_c2_projection",
+        backend=KernelBackend.DEEPGEMM,
+        target="sglang.kernels.ops.gemm.ascend_c2_projection:ascend_c2_projection",
+        capabilities=frozenset({CapabilityRequirement.NPU}),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.ascend_c2_projection",
+        backend=KernelBackend.TORCH,
+        target="sglang.kernels.ops.gemm.ascend_c2_projection:ascend_c2_projection",
+        capabilities=frozenset({CapabilityRequirement(device=DeviceType.CPU)}),
+    )
+)
 register_kernel(
     KernelSpec(
         op="gemm.linear_bf16_fp32",

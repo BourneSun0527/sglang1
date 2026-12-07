@@ -42,6 +42,7 @@ from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
     DeferredBootstrap,
 )
+from sglang.srt.disaggregation.common.utils import kv_layout_mismatch
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
@@ -1648,15 +1649,12 @@ class CommonKVManager(BaseKVManager):
                 f"prefill={info.attn_tp_size}, decode={self.attn_tp_size}."
             )
 
-        if (
-            info.kv_layout is not None
-            and self.kv_layout is not None
-            and info.kv_layout != self.kv_layout
-        ):
+        if kv_layout_mismatch(self.kv_layout, info.kv_layout):
             raise RuntimeError(
                 f"KV layout mismatch: prefill server has kv_layout={info.kv_layout}, "
                 f"but decode server has kv_layout={self.kv_layout}. Both servers "
-                f"must use the same --dsv4-attn-backend and SGLANG_DSV4_KV_LAYOUT."
+                "must use matching attention backends, KV layouts, and "
+                "SGLANG_OPT_NPU_DSV41_DEEPINFER_INDEXER settings."
             )
 
         self._check_prefill_state_entries(info)
@@ -3494,6 +3492,10 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             return web.Response(
                 text="DeepSeek-V4.1 DSpark PD layout differs across prefill ranks",
                 status=400,
+            )
+        if self._registered_count and kv_layout_mismatch(self.kv_layout, kv_layout):
+            return web.Response(
+                text="KV layout differs across prefill ranks", status=400
             )
         if (
             self.spec_kv_layout is not None

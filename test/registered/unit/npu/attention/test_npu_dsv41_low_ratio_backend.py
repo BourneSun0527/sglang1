@@ -9,6 +9,7 @@ Everything here is pure device-agnostic torch arithmetic plus a stub for the
 
 import sys
 import unittest
+from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -666,6 +667,128 @@ class TestPdBufferEnumeration(unittest.TestCase):
     def test_a_stage_without_low_ratios_describes_nothing(self):
         (ptrs, lens, items), _, _ = self._pool(ratios=(), page_size=128)
         self.assertEqual((ptrs, lens, items), ([], [], []))
+
+
+class TestDeepInferIndexStorage(CustomTestCase):
+    @staticmethod
+    def _pool(*, ratio=2, page_size=64):
+        pool = object.__new__(dsv4_memory_pool.DSV41NPUIndexerPool)
+        pool._combined_index_k = True
+        pool._blocked_index_k = ratio == 2
+        pool._kernel_page_size = pool.page_size = page_size
+        pool.size = (512 + 256) // ratio
+        pool.index_head_dim = 128
+        pool.layer_num = 1
+        pool.device = "cpu"
+        pool.memory_saver_adapter = SimpleNamespace(region=lambda _: nullcontext())
+        pool._create_buffer()
+        return pool
+
+    def test_prologue_split_views_alias_the_combined_page(self):
+        for kp in (64, 128):
+            with self.subTest(page_size=kp):
+                pool = self._pool(page_size=kp)
+                key, scale = pool.get_index_k(0), pool.get_index_scale(0)
+                key[1, 17, 0].fill_(11)
+                scale[1, 17, 0].fill_(23)
+                page = pool.get_index_k_combined_block(0)[1].flatten()
+                self.assertEqual(page[17 * 64 : 18 * 64].tolist(), [11] * 64)
+                self.assertEqual(
+                    page[kp * 64 + 17 * 4 : kp * 64 + 18 * 4].tolist(), [23] * 4
+                )
+                self.assertNotEqual(
+                    pool.get_index_k_blocked(0).data_ptr(),
+                    pool.get_index_k_combined(0).data_ptr(),
+                )
+
+    def test_pd_transfers_native_and_blocked_bytes_once_per_full_page(self):
+        pool = self._pool()
+        kv = torch.zeros((4, 128, 1, 288), dtype=torch.uint8)
+        owner = SimpleNamespace(
+            c4_kv_pool=None,
+            kv_pools={2: SimpleNamespace(kv_buffer=[kv])},
+            page_size=256,
+            _indexer_pool=lambda _: pool,
+        )
+        ptrs, lens, items = DSV4NPUTokenToKVPool.get_contiguous_buf_infos(owner)
+        self.assertEqual(items, [128 * 288, 128 * 68, 128 * 68])
+        self.assertEqual(len(set(ptrs)), 3)
+        self.assertEqual(lens[1], pool.get_index_k_combined(0).nbytes)
+        self.assertEqual(lens[2], pool.get_index_k_blocked(0).nbytes)
+
+    def test_c1_allocates_only_combined_cache(self):
+        pool = self._pool(ratio=1)
+        self.assertEqual(len(pool.contiguous_page_row_buffers()), 1)
+        self.assertEqual(pool._blocked_storage, [])
+
+    def test_pd_layer_ids_follow_each_cache_region_on_a_pp_stage(self):
+        owner = SimpleNamespace(
+            c4_kv_pool=None,
+            index_pools={1: self._pool(ratio=1), 2: self._pool(ratio=2)},
+            sources_by_ratio={1: [12], 2: [13]},
+        )
+        self.assertEqual(
+            DSV4NPUTokenToKVPool.get_kv_layer_ids(owner), [12, 12, 13, 13, 13]
+        )
+
+    def test_pd_tag_retains_flashmla_and_mqsmla_row_sizes(self):
+        owner = object.__new__(DSV4NPUTokenToKVPool)
+        owner.uniform_fp8 = False
+        owner.qk_nope_head_dim, owner.qk_rope_head_dim = 448, 64
+        owner.compression_ratios = [2]
+        owner._is_v41_model = lambda: True
+        layout = dsv4_memory_pool.NPUDSV4KVLayout
+        for window, compressed, expected in (
+            (
+                layout.V41_SWA_FP8,
+                layout.V41_CMP_FP4,
+                "v41_fp8:528B,c2:v41_fp4:288B",
+            ),
+            (
+                layout.V41_MQSMLA_SWA_FP8,
+                layout.V41_MQSMLA_CMP_FP4,
+                "v41_mqsmla_fp8:544B,c2:v41_mqsmla_fp4:320B",
+            ),
+        ):
+            with (
+                self.subTest(layout=window),
+                patch.object(
+                    dsv4_memory_pool, "use_deepinfer_index_k", return_value=True
+                ),
+            ):
+                owner._window_kv_layout = lambda: window
+                owner.compressed_kv_layout = lambda _: compressed
+                self.assertEqual(
+                    owner.pd_kv_layout(),
+                    expected + f",index:deepinfer-combined-v1-p{DSV41_INDEX_PAGE_SIZE}"
+                    "+c2-blocked64-v1",
+                )
+
+    def test_blocked_budget_matches_reserved_and_padding_rows(self):
+        from sglang.srt.model_executor.pool_configurator import (
+            DSV4PoolConfigurator,
+        )
+
+        cfg = object.__new__(DSV4PoolConfigurator)
+        cfg._unified = False
+        cfg._npu_low_ratio_bf16 = False
+        cfg._npu_dspark_draft_layers = 0
+        cfg.num_layers_total = 0
+        cfg.page_size = 256
+        cfg.kv_bytes = 528
+        cfg.low_ratio_index_bytes = 68
+        cfg.num_layers = lambda ratio: int(ratio == 2)
+        cfg._spec_infl = 1.0
+        totals = []
+        with patch("sglang.srt.model_executor.pool_configurator._is_npu", True):
+            for enabled in (False, True):
+                cfg._npu_deepinfer_index = enabled
+                totals.append(
+                    512 * cfg._compressed_bytes_per_full_token(2)
+                    + cfg._get_low_ratio_kv_padding_bytes(512)
+                )
+        pool = self._pool(page_size=DSV41_INDEX_PAGE_SIZE)
+        self.assertEqual(totals[1] - totals[0], pool.get_index_k_blocked(0).nbytes)
 
 
 class TestCompact1d(unittest.TestCase):
@@ -2069,7 +2192,16 @@ class TestV41PoolWritePath(unittest.TestCase):
         return recorder
 
     def test_window_row_compacts_the_epilog_output_into_528b_rows(self):
-        buf = torch.full((2, 4, 1, 528, ), 9, dtype=torch.uint8)
+        buf = torch.full(
+            (
+                2,
+                4,
+                1,
+                528,
+            ),
+            9,
+            dtype=torch.uint8,
+        )
         recorder = self._write(
             buf=buf,
             loc=torch.tensor([[0, 1], [2, 3]], dtype=torch.int64),
@@ -2102,9 +2234,7 @@ class TestV41PoolWritePath(unittest.TestCase):
     def test_compressed_row_goes_to_the_flashmla_store(self):
         store = MagicMock()
         buf = torch.zeros(2, 4, 1, 288, dtype=torch.uint8)
-        with patch.object(
-            dsv41_flashmla_kv, "store_flashmla_kv", store
-        ):
+        with patch.object(dsv41_flashmla_kv, "store_flashmla_kv", store):
             DSV4NPUTokenToKVPool._write_dsv41_packed_kv(
                 self._SELF,
                 buf=buf,
@@ -2945,9 +3075,7 @@ class TestDs41OperatorResolver(unittest.TestCase):
 
     def test_resolver_uses_public_kernel_apis(self):
         operator_groups = {
-            "sgl_kernel_npu.operators.attention": (
-                "compressor_v2",
-            ),
+            "sgl_kernel_npu.operators.attention": ("compressor_v2",),
             "sgl_kernel_npu.operators.indexer": (
                 "indexer_prologue_k_dsl",
                 "quant_lightning_indexer_dsl",
