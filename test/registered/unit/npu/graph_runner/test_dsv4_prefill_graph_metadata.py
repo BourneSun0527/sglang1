@@ -4,6 +4,7 @@ The captured segment reads these tensors by address, so replay must refresh
 their contents in place.  No NPU is required: the copy logic is pure torch.
 """
 
+import copy
 import unittest
 from types import SimpleNamespace
 
@@ -11,6 +12,7 @@ import torch
 
 from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     Dsv4PrefillGraphMetadata,
+    Dsv41PrefillGraphMetadata,
     compress_capacity,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -198,6 +200,35 @@ class TestDsv4PrefillGraphMetadata(CustomTestCase):
         # The caller still owns the shared attribute; the state only tracks
         # the per-layer buffers the break reads.
         self.assertIsNone(seed.c4_topk_indices)
+
+    def test_tail_capture_rebuilds_plans_without_clearing_eager_metadata(self):
+        eager_plan = torch.tensor([11, 12], dtype=torch.int32)
+        live = SimpleNamespace(dsv41_deepinfer_plans={2: eager_plan})
+        state = Dsv41PrefillGraphMetadata()
+        # Exact-tail allocation shallow-copies the live metadata. Its first
+        # warmup must detach the plan cache before producing fixed-tail rows.
+        state.metadata = copy.copy(live)
+        state.clear_tail_index_outputs()
+        self.assertEqual(state.metadata.dsv41_deepinfer_plans, {})
+        self.assertIs(live.dsv41_deepinfer_plans[2], eager_plan)
+
+        # Every body execution (warmup, then recording) must run the row
+        # producer again so its outputs belong to that execution's graph pool.
+        for marker in (21, 31):
+            previous = state.metadata.dsv41_deepinfer_plans
+            plan = torch.tensor([marker], dtype=torch.int32)
+            previous[2] = plan
+            state.stage_topk(7, plan)
+            state.metadata.c2_topk_indices = plan
+            state.metadata.dsv41_candidate_blocks = (plan, plan)
+            state.clear_tail_index_outputs()
+            self.assertEqual(state.metadata.dsv41_deepinfer_plans, {})
+            self.assertIsNot(state.metadata.dsv41_deepinfer_plans, previous)
+            self.assertIs(previous[2], plan)
+            self.assertEqual(state.topk_by_layer, {})
+            self.assertIsNone(state.metadata.c2_topk_indices)
+            self.assertIsNone(state.metadata.dsv41_candidate_blocks)
+        self.assertIs(live.dsv41_deepinfer_plans[2], eager_plan)
 
 
 if __name__ == "__main__":

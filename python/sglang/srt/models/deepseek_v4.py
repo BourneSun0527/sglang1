@@ -61,6 +61,10 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
     prime_rope_cos_sin,
     rope_cos_sin,
 )
+from sglang.srt.hardware_backend.npu.moe.deepgemm_prefill import (
+    defer_prefill_workspace_fence,
+    wait_prefill_workspace_fence,
+)
 from sglang.srt.hardware_backend.npu.utils import (
     use_npu_arch35_mxfp8_wo_a,
 )
@@ -194,10 +198,6 @@ from sglang.srt.models.deepseek_common.utils import (
     _use_aiter_bpreshuffle_gfx95,
     is_wint4afp8_or_wint4a16_config,
     quant_blocks_shared_experts_fusion,
-)
-from sglang.srt.hardware_backend.npu.moe.deepgemm_prefill import (
-    defer_prefill_workspace_fence,
-    wait_prefill_workspace_fence,
 )
 from sglang.srt.models.deepseek_v4_mhc import MHC_POST_MULT_VALUE
 from sglang.srt.models.deepseek_v4_platform_stage import (
@@ -345,15 +345,14 @@ def _mxfp8_shared_input_quant(wq_a, wkv, x):
         or x.shape[0] == 0
     ):
         return None
-    qx, scale = torch.ops.npu.npu_dynamic_mx_quant(
-        x, dst_type=torch.float8_e4m3fn
-    )
+    qx, scale = torch.ops.npu.npu_dynamic_mx_quant(x, dst_type=torch.float8_e4m3fn)
     return (qx, scale, x.shape)
 
 
 def _apply_pre_quantized(linear, shared_q):
     qx, scale, shape = shared_q
     return linear.quant_method.apply_pre_quantized(linear, qx, scale, shape)
+
 
 DEEPSEEK_V4_STACKED_PARAMS_MAPPING: List[Tuple[str, str, int]] = [
     ("gate_up_proj", "gate_proj", 0),
@@ -869,7 +868,9 @@ def deepseek_v4_attention_with_output(
     # (and a device Slice for the ones that reach a kernel). Only narrow when
     # padding rows actually exist.
     def _narrow(tensor: torch.Tensor) -> torch.Tensor:
-        return tensor if real_num_tokens >= tensor.shape[0] else tensor[:real_num_tokens]
+        return (
+            tensor if real_num_tokens >= tensor.shape[0] else tensor[:real_num_tokens]
+        )
 
     query = _narrow(query)
     key_value = _narrow(key_value)
@@ -986,9 +987,7 @@ def deepseek_v4_low_ratio_sources(layer, x, q_lora, positions) -> None:
         layer=layer,
         x=_narrow(x),
         q_lora=(
-            _hip.live_rows(q_lora, real_num_tokens)
-            if _is_hip
-            else _narrow(q_lora)
+            _hip.live_rows(q_lora, real_num_tokens) if _is_hip else _narrow(q_lora)
         ),
         positions=_narrow(positions),
         forward_batch=forward_batch,
@@ -1818,6 +1817,7 @@ class MQALayer(MqaAttentionBase):
             or o_sf is None
         ):
             return
+
         def _sf_to_fp32(sf: torch.Tensor) -> torch.Tensor:
             # The checkpoint stores UE8M0 bytes; the loader may hand us fp32
             # (exact powers of two), e8m0 or raw uint8. Normalize to fp32 so
@@ -1842,11 +1842,15 @@ class MQALayer(MqaAttentionBase):
             .contiguous()
         )
         o_data = (
-            o_w if o_w.shape[0] == self.hidden_size else o_w.transpose(0, 1)
-        ).detach().contiguous()
+            (o_w if o_w.shape[0] == self.hidden_size else o_w.transpose(0, 1))
+            .detach()
+            .contiguous()
+        )
 
-        wv_sf_f32 = _sf_to_fp32(wv_sf.detach()).contiguous().reshape(
-            self.n_local_groups, self.o_lora_rank // 32, wv_input_dim // 32
+        wv_sf_f32 = (
+            _sf_to_fp32(wv_sf.detach())
+            .contiguous()
+            .reshape(self.n_local_groups, self.o_lora_rank // 32, wv_input_dim // 32)
         )
         wv_scale = deep_gemm.transform_sf_into_required_layout(
             wv_sf_f32,
@@ -2051,9 +2055,7 @@ class MQALayer(MqaAttentionBase):
             x_sf = x_sf.permute(1, 0).contiguous().permute(1, 0)
         q_dim = self.n_local_heads * self.head_dim
         qb_out_dim = q_dim + self._v41f_index_q_dim
-        q = torch.empty(
-            (x.shape[0], qb_out_dim), dtype=torch.bfloat16, device=x.device
-        )
+        q = torch.empty((x.shape[0], qb_out_dim), dtype=torch.bfloat16, device=x.device)
         pool = get_token_to_kv_pool()
         cache = pool.get_swa_buffer(self.layer_id).view(torch.uint8)
         slots = attn_backend.get_swa_out_cache_loc(forward_batch).to(torch.int32)
@@ -2072,9 +2074,7 @@ class MQALayer(MqaAttentionBase):
         )
         index_q_b = None
         if self._v41f_index_q_dim:
-            q_b, index_q_b = q.split(
-                [q_dim, self._v41f_index_q_dim], dim=-1
-            )
+            q_b, index_q_b = q.split([q_dim, self._v41f_index_q_dim], dim=-1)
             q = q_b.contiguous().view(-1, self.n_local_heads, self.head_dim)
         else:
             q = q.view(-1, self.n_local_heads, self.head_dim)
@@ -2898,7 +2898,9 @@ class MQALayer(MqaAttentionBase):
                 if native_mx_input is None:
                     q_lora, _ = self.wq_a(x_linear)
                 else:
-                    q_lora = self._project_native_mx_activation(self.wq_a, native_mx_input)
+                    q_lora = self._project_native_mx_activation(
+                        self.wq_a, native_mx_input
+                    )
             qkv_a = None
 
         kv: Optional[torch.Tensor]
@@ -3110,7 +3112,9 @@ class MQALayer(MqaAttentionBase):
                 if reported is None:
                     reported = attn_backend._native_wqkv_reuse_rows = set()
                 if x.shape[0] not in reported:
-                    logger.info("Native WQ-A/WKV reused MXFP8 input for %d rows", x.shape[0])
+                    logger.info(
+                        "Native WQ-A/WKV reused MXFP8 input for %d rows", x.shape[0]
+                    )
                     reported.add(x.shape[0])
             else:
                 kv, _ = self.wkv(x)
@@ -4012,9 +4016,7 @@ class MQALayer(MqaAttentionBase):
             qk_nope_dim=self.qk_nope_head_dim,
         )
         o = o.view(o.shape[0], self.n_local_groups, -1)
-        x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(
-            o, dst_type=torch.float8_e4m3fn
-        )
+        x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(o, dst_type=torch.float8_e4m3fn)
         # [T, G, D/64, 2] u8 -> int16 [T, G, D/64], then MN-major for the kernel.
         x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
         x_sf = x_sf.permute(1, 2, 0).contiguous().permute(2, 0, 1)
@@ -4037,9 +4039,7 @@ class MQALayer(MqaAttentionBase):
             (mid_fp8, mid_sf),
             recipe=(1, 1, 32),
         )
-        mid_sf_u8 = mid_sf.contiguous().view(torch.uint8).view(
-            t, mid_dim // 64, 2
-        )
+        mid_sf_u8 = mid_sf.contiguous().view(torch.uint8).view(t, mid_dim // 64, 2)
         e8m0 = torch.float8_e8m0fnu
         return torch.ops.npu.npu_quant_matmul(
             mid_fp8.flatten(1, 2),
@@ -5062,9 +5062,7 @@ class DeepseekV4Model(nn.Module):
             for engram_layer_id in self.engram_layout.layer_ids:
                 engram = self.layers[engram_layer_id].engram
                 if engram is not None:
-                    engram.prefetch(
-                        hash_ids[:, engram.layer_hash_index], forward_batch
-                    )
+                    engram.prefetch(hash_ids[:, engram.layer_hash_index], forward_batch)
         tail = None
         if (
             self.late_layer_start is not None
@@ -5117,7 +5115,9 @@ class DeepseekV4Model(nn.Module):
         if _is_cuda:
             residual_batch.start(forward_batch)
             hidden_states = residual_batch.set_written(state, forward_batch)
-        defer_moe_fence = _is_npu and envs.SGLANG_NPU_EXPERIMENT_DEFER_PREFILL_FENCE.get()
+        defer_moe_fence = (
+            _is_npu and envs.SGLANG_NPU_EXPERIMENT_DEFER_PREFILL_FENCE.get()
+        )
         for i in range(self.start_layer, self.end_layer):
             if defer_moe_fence and (
                 i == self.late_layer_start or self.layers[i].engram is not None
@@ -6377,6 +6377,12 @@ class DeepseekV4ForCausalLM(
                 module.setup_mega_attention()
                 module.setup_v41f_wv_o_proj()
                 module.setup_v41f_qkv_lora()
+            elif (
+                _is_npu
+                and envs.SGLANG_OPT_NPU_DSV41_C2_FUSED_PROJECTION.get()
+                and isinstance(module, DeepseekV41Compressor)
+            ):
+                module.prepare_npu_c2_projection()
 
         if is_nextn:
             return
