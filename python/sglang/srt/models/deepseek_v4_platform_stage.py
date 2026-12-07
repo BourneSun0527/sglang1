@@ -656,7 +656,9 @@ class NonCudaDSparkMixin(NonCudaDecoderMixin):
 
     def _run_ffn(self, x: torch.Tensor, forward_batch: ForwardBatch) -> torch.Tensor:
         shape = x.shape
-        x = x.reshape(-1, self.dim)
+        # Keep the tensor object that carries the MXFP8 handoff to MegaMoE.
+        if x.ndim != 2:
+            x = x.reshape(-1, self.dim)
         y = self._run_moe_ffn_dp_sync(
             x, forward_batch, input_ids=None, input_ids_global=None
         )
