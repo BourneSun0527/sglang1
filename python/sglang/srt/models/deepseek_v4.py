@@ -5489,6 +5489,16 @@ class DeepseekV4Model(nn.Module):
                 return self._forward_impl(
                     input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
                 )
+        except Exception:
+            if _is_npu and forward_batch.forward_mode.is_target_verify():
+                attn_backend = get_attn_backend()
+                if getattr(
+                    attn_backend.forward_metadata,
+                    "dsv41_verify_metadata_multi_stream",
+                    False,
+                ):
+                    attn_backend.discard_verify_metadata_events()
+            raise
         finally:
             residual_batch.clear(forward_batch)
 
@@ -5692,6 +5702,11 @@ class DeepseekV4Model(nn.Module):
                 hidden_states = last_layer.hc_post(
                     hidden_states, prev_residual, prev_post, prev_comb
                 )
+
+        if _is_npu and getattr(
+            attn_backend.forward_metadata, "dsv41_verify_metadata_multi_stream", False
+        ):
+            attn_backend.join_verify_index_metadata()
 
         if not self.pp_group.is_last_rank:
             # Flatten 3D mHC tensor for PP IPC.

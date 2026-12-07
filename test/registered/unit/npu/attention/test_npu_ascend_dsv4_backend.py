@@ -5,8 +5,11 @@ Unit tests for sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.
 import math
 import sys
 import unittest
+from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
+from unittest.mock import call as mock_call
+from unittest.mock import patch
 
 import torch
 
@@ -77,6 +80,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
     DSV4NPUTokenToKVPool,
     NPUCompressStatePool,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 
 _BACKEND_NPU_OPS = (
     "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.npu_attention_ops"
@@ -85,6 +89,162 @@ _BACKEND_NPU_OPS = (
 _BACKEND_INDEXER_OPS = (
     "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.npu_indexer_ops"
 )
+
+
+class TestVerifyMetadataStream(unittest.TestCase):
+    def test_failed_metadata_build_discards_pending_events(self):
+        backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
+        batch = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+        backend.forward_metadata = SimpleNamespace(
+            dsv41_verify_metadata_in_graph=True,
+            dsv41_verify_metadata_multi_stream=True,
+            dsv41_verify_metadata_events=(object(), object()),
+        )
+        backend.request_window_controller = None
+        npu = MagicMock()
+        npu.stream.return_value = nullcontext()
+        with (
+            patch.object(torch, "npu", npu, create=True),
+            patch.object(backend, "_build_in_graph_verify_attention_metadata"),
+            patch.object(
+                backend,
+                "_build_in_graph_verify_index_metadata",
+                side_effect=RuntimeError("capture failed"),
+            ) as build_index,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "capture failed"):
+                backend.init_forward_metadata_in_graph(batch)
+            self.assertIsNone(backend.forward_metadata.dsv41_verify_metadata_events)
+            backend._join_verify_attention_metadata()
+            backend.join_verify_index_metadata()
+            npu.current_stream.return_value.wait_event.assert_not_called()
+
+            build_index.side_effect = None
+            side = npu.Stream.return_value
+            attention_ready, index_ready = object(), object()
+            side.record_event.side_effect = [attention_ready, index_ready]
+            backend.init_forward_metadata_in_graph(batch)
+            backend.join_verify_index_metadata()
+            npu.current_stream.return_value.wait_event.assert_called_once_with(
+                index_ready
+            )
+
+    def test_fork_verify_metadata_after_window_refresh(self):
+        backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
+        backend._dsv4_graph_tokens_per_req = 1
+        batch = SimpleNamespace(
+            batch_size=2,
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            positions=torch.tensor([11, 0], dtype=torch.int64),
+            out_cache_loc=torch.tensor([511, -1], dtype=torch.int32),
+        )
+        ratio_one = torch.empty(2, dtype=torch.int32)
+        ratio_two = torch.empty_like(ratio_one)
+        residual = torch.empty_like(ratio_one)
+        fm = backend.forward_metadata = SimpleNamespace(
+            dsv41_verify_metadata_in_graph=True,
+            dsv41_verify_metadata_multi_stream=True,
+            request_window_layout=object(),
+            seqused=torch.tensor([1, 0], dtype=torch.int32),
+            actual_seq_lengths_kv=torch.tensor([13, 1], dtype=torch.int32),
+            dsv41_verify_index_lengths={
+                1: (ratio_one, None),
+                2: (ratio_two, residual),
+            },
+        )
+        controller = backend.request_window_controller = MagicMock()
+        npu = MagicMock()
+        npu.stream.return_value = nullcontext()
+        npu.is_current_stream_capturing.return_value = True
+        current = npu.current_stream.return_value
+        side = npu.Stream.return_value
+        attention_ready = object()
+        index_ready = object()
+        side.record_event.side_effect = [attention_ready, index_ready]
+        with (
+            patch.object(torch, "npu", npu, create=True),
+            patch(
+                "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.is_npu_arch35",
+                return_value=True,
+            ),
+            patch.object(backend, "_write_dsv41_verify_rows") as write_rows,
+            patch.object(backend, "_dsv41_attention_kernel_metadata") as build_attn,
+            patch.object(backend, "_refresh_graph_dsv41_index_page_tables") as index_pages,
+            patch.object(backend, "_dsv41_index_kernel_metadata") as build_index,
+        ):
+            calls = MagicMock()
+            calls.attach_mock(controller.refresh_graph_in_graph, "refresh_window")
+            calls.attach_mock(side, "side")
+            side.attach_mock(write_rows, "write_rows")
+            side.attach_mock(build_attn, "build_attention")
+            side.attach_mock(index_pages, "expand_index_pages")
+            side.attach_mock(build_index, "build_index")
+            backend.init_forward_metadata_in_graph(batch)
+            self.assertEqual(
+                [name for name, _, _ in calls.mock_calls],
+                [
+                    "refresh_window",
+                    "side.wait_stream",
+                    "side.write_rows",
+                    "side.build_attention",
+                    "side.record_event",
+                    "side.expand_index_pages",
+                    "side.build_index",
+                    "side.record_event",
+                ],
+            )
+            side.wait_stream.assert_called_once_with(current)
+            # Dispatch gets zero for the idle row. Compute still sees its sentinel.
+            self.assertEqual(build_index.call_args.kwargs["kv_lens"].tolist(), [13, 0])
+            self.assertEqual(ratio_one.tolist(), [13, 1])
+            self.assertEqual(ratio_two.tolist(), [6, 0])
+            self.assertEqual(residual.tolist(), [1, 1])
+            current.wait_event.assert_not_called()
+            backend._join_verify_attention_metadata()
+            backend._join_verify_attention_metadata()
+            backend.join_verify_index_metadata()
+            backend.join_verify_index_metadata()
+            self.assertEqual(
+                current.wait_event.call_args_list,
+                [mock_call(attention_ready), mock_call(index_ready)],
+            )
+
+            # An index-first or unused fork only needs the later event.
+            current.wait_event.reset_mock()
+            side.record_event.side_effect = [attention_ready, index_ready]
+            fm.actual_seq_lengths_kv.copy_(torch.tensor([84, 129]))
+            fm.seqused.fill_(1)
+            backend.init_forward_metadata_in_graph(batch)
+            backend.join_verify_index_metadata()
+            backend._join_verify_attention_metadata()
+            current.wait_event.assert_called_once_with(index_ready)
+            lengths, remainder = backend._dsv41_index_input_lengths(
+                batch, 2, with_residual=True
+            )
+            self.assertIs(lengths, ratio_two)
+            self.assertIs(remainder, residual)
+            self.assertEqual(lengths.tolist(), [42, 64])
+            self.assertEqual(remainder.tolist(), [0, 1])
+
+            calls.reset_mock()
+            fm.dsv41_verify_metadata_multi_stream = False
+            fm.dsv41_verify_index_lengths = None
+            backend.init_forward_metadata_in_graph(batch)
+            lengths, remainder = backend._dsv41_index_input_lengths(
+                batch, 2, with_residual=True
+            )
+            self.assertEqual(lengths.tolist(), [42, 64])
+            self.assertEqual(remainder.tolist(), [0, 1])
+            self.assertEqual(
+                [name for name, _, _ in calls.mock_calls],
+                [
+                    "refresh_window",
+                    "side.write_rows",
+                    "side.build_attention",
+                    "side.expand_index_pages",
+                    "side.build_index",
+                ],
+            )
 
 
 class TestVerifyCompressPositions(unittest.TestCase):
