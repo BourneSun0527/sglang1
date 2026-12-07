@@ -26,6 +26,7 @@ DeepInfer's tilelang ops.
 from __future__ import annotations
 
 import functools
+from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
 import torch
@@ -188,33 +189,81 @@ def _prefill_plan(
     return plan
 
 
-def _decode_meta(backend, layer, forward_batch, rows: int):
-    """``(klen [bs] int32, block_table [bs, pages], query_indices [T])``.
+@dataclass
+class _DecodeMQAPlan:
+    klen: torch.Tensor
+    block_table: torch.Tensor
+    query_indices: torch.Tensor
+    max_context: int
+    dense_schedule: torch.Tensor | None = None
+    sparse_schedules: dict[tuple[int, int, torch.Tensor], torch.Tensor] = field(
+        default_factory=dict
+    )
 
-    ``rows`` is the query-row count the caller already has, so this never reads
-    a device sum back to the host (which would break graph replay).
-    """
+
+def _decode_plan(backend, layer, forward_batch, rows: int) -> _DecodeMQAPlan:
+    """Reuse the row-expanded page table and bounds for one ratio in a forward."""
+    from sglang.kernels.ops.attention.dsv4.paged_mqa_ascend import (
+        prepare_ascend_paged_mqa_rows,
+    )
+
     ratio = layer.compress_ratio
     fm = backend.forward_metadata
-    klen = (backend._dsv41_qli_kv_lens(forward_batch) // ratio).to(torch.int32)
+    # Keep the workspaces on the live batch so graph buckets do not retain a
+    # Python reference to the gathered K after their forward has been captured.
+    state = getattr(forward_batch, "dsv41_deepinfer_mqa_state", None)
+    if state is None or state[0] is not fm:
+        state = forward_batch.dsv41_deepinfer_mqa_state = (fm, {})
+    plans = state[1]
+    key = (ratio, rows)
+    if key in plans:
+        return plans[key]
+
+    kv_lens = backend._dsv41_qli_kv_lens(forward_batch, dtype=torch.int32)
     block_table = getattr(fm, f"c{ratio}_index_page_table")
     if block_table is None:
         raise RuntimeError(
             f"DeepSeek-V4.1 DeepInfer decode for layer {layer.layer_id} is "
             f"missing the c{ratio} index page table."
         )
-    if block_table.dtype != torch.int32:
-        block_table = block_table.to(torch.int32)
-    batch = int(forward_batch.batch_size)
-    cu = fm.actual_seq_lengths_q_pa
-    counts = (cu[1 : 1 + batch] - cu[:batch]).to(torch.int64)
-    # The DeepGEMM-Ascend paged kernels assert int32 indices.
-    query_indices = torch.repeat_interleave(
-        torch.arange(batch, device=klen.device, dtype=torch.int32),
-        counts,
-        output_size=rows,
+    klen, query_indices, block_table = prepare_ascend_paged_mqa_rows(
+        kv_lens, fm.actual_seq_lengths_q_pa, block_table, rows, ratio
     )
-    return klen, block_table, query_indices
+    context_len = int(getattr(backend, "_dsv4_context_len", 0) or 0)
+    max_context = (
+        context_len // ratio
+        if context_len
+        else (int(klen.max().item()) if klen.numel() else 0)
+    )
+    plan = _DecodeMQAPlan(klen, block_table, query_indices, max_context)
+    plans[key] = plan
+    return plan
+
+
+def _sparse_decode_schedule(
+    plan: _DecodeMQAPlan,
+    k_owner: int,
+    page_size: int,
+    block_ids: torch.Tensor,
+    block_size: int,
+    q_dtype: torch.dtype,
+) -> torch.Tensor:
+    # DeepGEMM FIRST gathers compact K; REUSE reads that snapshot. A different
+    # owner or a new candidate tensor needs its own FIRST even in this forward.
+    key = (k_owner, block_size, block_ids)
+    schedule = plan.sparse_schedules.get(key)
+    if schedule is None:
+        schedule = _dg().get_paged_sparse_mqa_logits_metadata(
+            plan.klen,
+            plan.block_table,
+            plan.query_indices,
+            page_size,
+            block_ids,
+            q_dtype,
+            block_size,
+        )
+        plan.sparse_schedules[key] = schedule
+    return schedule
 
 
 def _candidate_cfg(indexer):
@@ -313,7 +362,7 @@ def prefill_topk(
     kv = (k_fp4, k_sf)
     dg = _dg()
     topk_fn = _topk()
-    candidate_block_max, get_candidate_compact_lens, restore = _candidate_ops()
+    _, get_candidate_compact_lens, restore = _candidate_ops()
 
     published = None
     if cfg is not None:
@@ -434,9 +483,12 @@ def decode_topk(
     Returns the physical pool slots and, for a source layer, the published
     ``(block_ids, compact_lens)``.
     """
+    from sglang.kernels.ops.attention.dsv4.paged_mqa_ascend import (
+        ascend_sorted_candidate_lengths,
+        map_ascend_sparse_mqa_indices_,
+    )
+
     indexer = layer.indexer
-    ratio = layer.compress_ratio
-    fm = backend.forward_metadata
     pool = backend.token_to_kv_pool
     rows = int((index_q_b if index_q_b is not None else q_lora).shape[0])
     topk = int(backend._dsv4_index_topk)
@@ -447,16 +499,8 @@ def decode_topk(
     q_fp4, q_sf = _q_pair(indexer, q_packed, descale_q, rows)
     # head_weights is native bf16, as the Ascend MQA logits kernels require.
 
-    klen, block_table, query_indices = _decode_meta(backend, layer, forward_batch, rows)
-    # Per-request tensors are already row-indexed when decode has one row per
-    # request; verify (several rows per request) must expand them along
-    # query_indices to satisfy the kernels' num_q_tokens == size(0) asserts.
-    if block_table.shape[0] == rows:
-        klen_rows = klen
-        block_table_rows = block_table
-    else:
-        klen_rows = klen[query_indices]
-        block_table_rows = block_table[query_indices]
+    plan = _decode_plan(backend, layer, forward_batch, rows)
+    klen_rows = plan.klen
     klen_col = klen_rows.unsqueeze(1)
     kv_cache = pool.get_index_k_combined(layer.layer_id)
     compressed_block_size = int(kv_cache.shape[1])
@@ -472,49 +516,33 @@ def decode_topk(
 
     dg = _dg()
     topk_fn = _topk()
-    candidate_block_max, get_candidate_compact_lens, restore = _candidate_ops()
-    convert_kv_index = _convert_kv_index()
 
     cfg = _candidate_cfg(indexer)
     out_blocks = None
     if cfg is not None:
-        out_blocks = torch.full(
-            (rows, cfg[0]), -1, dtype=torch.int32, device=q_fp4.device
-        )
+        out_blocks = torch.empty((rows, cfg[0]), dtype=torch.int32, device=q_fp4.device)
 
     q_paged = (q_fp4.unsqueeze(1), q_sf.unsqueeze(1))
-    context_len = int(getattr(backend, "_dsv4_context_len", 0) or 0)
-    max_context = (
-        context_len // ratio
-        if context_len
-        else (int(klen.max().item()) if klen.numel() else 0)
-    )
     if block_ids is None:
-        schedule = dg.get_paged_mqa_logits_metadata(
-            klen_col,
-            int(backend._dsv4_index_n_heads),
-            query_indices,
-        )
+        if plan.dense_schedule is None:
+            plan.dense_schedule = dg.get_paged_mqa_logits_metadata(
+                klen_col, int(backend._dsv4_index_n_heads), plan.query_indices
+            )
         p_sum = dg.fp8_fp4_paged_mqa_logits(
             q_paged,
             kv_cache,
             weights,
             klen_col,
-            block_table_rows,
-            schedule,
-            max_context,
-            indices=query_indices,
+            plan.block_table,
+            plan.dense_schedule,
+            plan.max_context,
+            indices=plan.query_indices,
             use_ascend_kv_layout=False,
         )
     else:
-        schedule = dg.get_paged_sparse_mqa_logits_metadata(
-            klen_rows,
-            block_table_rows,
-            query_indices,
-            compressed_block_size,
-            block_ids,
-            q_fp4.dtype,
-            block_size,
+        k_owner = pool.layer_mapping[layer.layer_id].compress_layer_id
+        schedule = _sparse_decode_schedule(
+            plan, k_owner, compressed_block_size, block_ids, block_size, q_fp4.dtype
         )
         p_sum = dg.fp8_fp4_paged_sparse_mqa_logits(
             q_paged,
@@ -539,17 +567,25 @@ def decode_topk(
         return_value=False,
     )[1]
     if block_ids is not None:
-        restore(topk_index, block_ids, block_size)
-    convert_kv_index(
-        topk_index.unsqueeze(1),
-        compressed_block_size,
-        topk_lens.unsqueeze(1),
-        block_table_rows,
-    )
+        map_ascend_sparse_mqa_indices_(
+            topk_index,
+            block_ids,
+            topk_lens,
+            plan.block_table,
+            block_size,
+            compressed_block_size,
+        )
+    else:
+        _convert_kv_index()(
+            topk_index.unsqueeze(1),
+            compressed_block_size,
+            topk_lens.unsqueeze(1),
+            plan.block_table,
+        )
     published = None
     if out_blocks is not None:
         published = (
             out_blocks,
-            get_candidate_compact_lens(out_blocks, klen_rows, cfg[1]),
+            ascend_sorted_candidate_lengths(out_blocks, klen_rows, cfg[1]),
         )
     return topk_index, published
