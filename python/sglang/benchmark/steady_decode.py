@@ -16,7 +16,9 @@ from pathlib import Path
 def install_host_timing(scheduler, target):
     """Instrument this benchmark worker. Buffer host timestamps until completion."""
     import torch.distributed as dist
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.scheduler_components.dp_attn import SchedulerDPAttnAdapter
+    from sglang.srt.speculative import dflash_info_v2
 
     thread = threading.local()
     pending = {}
@@ -24,12 +26,14 @@ def install_host_timing(scheduler, target):
     select_batch = scheduler.get_next_batch_to_run
     prepare = SchedulerDPAttnAdapter.maybe_prepare_mlp_sync_batch
     run_batch = scheduler.run_batch
+    update_batch = scheduler.update_running_batch
+    alloc_for_spec_decode = dflash_info_v2.alloc_for_spec_decode
 
-    def time_call(fn, label):
+    def time_call(fn, label, *, update_only=False):
         @wraps(fn)
         def timed(*args, **kwargs):
             events = getattr(thread, "events", None)
-            if events is None:
+            if events is None or (update_only and not getattr(thread, "in_update", False)):
                 return fn(*args, **kwargs)
             name = thread.phase + label
             events.append((name + "_enter", time.monotonic_ns()))
@@ -38,6 +42,25 @@ def install_host_timing(scheduler, target):
             return result
 
         return timed
+
+    @wraps(update_batch)
+    def update(self, batch):
+        thread.in_update = True
+        try:
+            return update_batch(self, batch)
+        finally:
+            thread.in_update = False
+
+    @wraps(alloc_for_spec_decode)
+    def alloc(*args, num_needed_tokens, **kwargs):
+        events = getattr(thread, "events", None)
+        recording = events is not None and getattr(thread, "in_update", False)
+        if recording:
+            events.append(("alloc_for_spec_decode_enter", time.monotonic_ns(), num_needed_tokens))
+        result = alloc_for_spec_decode(*args, num_needed_tokens=num_needed_tokens, **kwargs)
+        if recording:
+            events.append(("alloc_for_spec_decode_exit", time.monotonic_ns()))
+        return result
 
     @wraps(prepare)
     def sync_phase(self, batch, need_sync=None):
@@ -77,7 +100,10 @@ def install_host_timing(scheduler, target):
 
     for name in ("gather", "broadcast"):
         setattr(dist, name, time_call(getattr(dist, name), name))
-    scheduler.update_running_batch = time_call(scheduler.update_running_batch, "update_running_batch")
+    scheduler.update_running_batch = time_call(update, "update_running_batch")
+    for name in ("filter_batch", "check_decode_mem", "prepare_for_decode", "maybe_evict_swa"):
+        setattr(ScheduleBatch, name, time_call(getattr(ScheduleBatch, name), name, update_only=True))
+    dflash_info_v2.alloc_for_spec_decode = alloc
     SchedulerDPAttnAdapter.maybe_prepare_mlp_sync_batch = sync_phase
     scheduler.get_next_batch_to_run = select
     scheduler.run_batch = launch
@@ -173,11 +199,11 @@ def measured_scheduler(*args, **kwargs):
                 with tmp.open("w", newline="") as f:
                     writer = csv.writer(f)
                     writer.writerow(("host", "dp_rank", "forward_iter", "batch_size",
-                                     "event", "monotonic_ns", "approx_unix_ns"))
+                                     "event", "monotonic_ns", "approx_unix_ns", "kv_requested_tokens"))
                     for iteration, marks in timing_rows:
-                        for event, ts in marks:
+                        for event, ts, *count in marks:
                             writer.writerow((hostname, rank, iteration, target, event,
-                                             ts, ts + clock_offset))
+                                             ts, ts + clock_offset, count[0] if count else None))
                 tmp.replace(timing_path)
             pending = path.with_suffix(".partial")
             pending.write_text(json.dumps(samples))
