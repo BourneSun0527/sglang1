@@ -2,11 +2,86 @@
 
 import argparse
 import asyncio
+import csv
 import json
 import os
 import random
+import socket
+import threading
 import time
+from functools import wraps
 from pathlib import Path
+
+
+def install_host_timing(scheduler, target):
+    """Instrument this benchmark worker. Buffer host timestamps until completion."""
+    import torch.distributed as dist
+    from sglang.srt.managers.scheduler_components.dp_attn import SchedulerDPAttnAdapter
+
+    thread = threading.local()
+    pending = {}
+    launches = {}
+    select_batch = scheduler.get_next_batch_to_run
+    prepare = SchedulerDPAttnAdapter.maybe_prepare_mlp_sync_batch
+    run_batch = scheduler.run_batch
+
+    def time_call(fn, label):
+        @wraps(fn)
+        def timed(*args, **kwargs):
+            events = getattr(thread, "events", None)
+            if events is None:
+                return fn(*args, **kwargs)
+            name = thread.phase + label
+            events.append((name + "_enter", time.monotonic_ns()))
+            result = fn(*args, **kwargs)
+            events.append((name + "_exit", time.monotonic_ns()))
+            return result
+
+        return timed
+
+    @wraps(prepare)
+    def sync_phase(self, batch, need_sync=None):
+        thread.phase = "candidate_" if need_sync is None else "selected_"
+        try:
+            return prepare(self, batch, need_sync)
+        finally:
+            thread.phase = ""
+
+    @wraps(select_batch)
+    def select(self, *args, **kwargs):
+        pending.clear()
+        events = [("select_enter", time.monotonic_ns())]
+        thread.events = events
+        thread.phase = ""
+        try:
+            plan = select_batch(self, *args, **kwargs)
+        finally:
+            thread.events = None
+        events.append(("select_exit", time.monotonic_ns()))
+        batch = plan.batch_to_run
+        if (batch is not None and batch.forward_mode.is_decode()
+                and len(batch.reqs) == target and batch.reqs[0].rid.startswith("bench-")):
+            pending[id(batch)] = events
+        return plan
+
+    @wraps(run_batch)
+    def launch(self, batch, *args, **kwargs):
+        events = pending.pop(id(batch), None)
+        if events is not None:
+            events.append(("run_batch_enter", time.monotonic_ns()))
+        result = run_batch(self, batch, *args, **kwargs)
+        if events is not None:
+            events.append(("run_batch_exit", time.monotonic_ns()))
+            launches[batch.forward_iter] = events
+        return result
+
+    for name in ("gather", "broadcast"):
+        setattr(dist, name, time_call(getattr(dist, name), name))
+    scheduler.update_running_batch = time_call(scheduler.update_running_batch, "update_running_batch")
+    SchedulerDPAttnAdapter.maybe_prepare_mlp_sync_batch = sync_phase
+    scheduler.get_next_batch_to_run = select
+    scheduler.run_batch = launch
+    return launches
 
 
 def measured_scheduler(*args, **kwargs):
@@ -26,6 +101,13 @@ def measured_scheduler(*args, **kwargs):
     launches = 0
     captured = 0
     profiler = None
+    host_timing = os.environ.get("DSV41_BENCH_HOST_TIMING") == "1"
+    if host_timing:
+        launches_by_iter = install_host_timing(Scheduler, target)
+        timing_rows = []
+        # One wall-clock anchor per worker. Use monotonic time for durations.
+        clock_offset = time.time_ns() - time.monotonic_ns()
+        hostname = socket.gethostname()
     run_batch = Scheduler.run_batch
 
     def profile_batch(self, batch, *args, **kwargs):
@@ -72,6 +154,7 @@ def measured_scheduler(*args, **kwargs):
         if not batch.reqs[0].rid.startswith("bench-"):
             return
         size = len(batch.reqs)
+        events = launches_by_iter.pop(batch.forward_iter, []) if host_timing else None
         batch_histogram[size] = batch_histogram.get(size, 0) + 1
         finishing = [req.rid for req in batch.reqs if req.finished()]
         if finishing:
@@ -80,8 +163,22 @@ def measured_scheduler(*args, **kwargs):
             now = time.perf_counter()
             lengths = [len(req.origin_input_ids) + len(req.output_ids) for req in batch.reqs]
             samples.append((batch.forward_iter, now, min(lengths), max(lengths)))
+            if host_timing:
+                timing_rows.append((batch.forward_iter, events))
         if finishing and len(finished_ids) >= target:
             path = folder / f"rank-{rank}.json"
+            if host_timing:
+                timing_path = folder / f"host-timing-dp{rank}.csv"
+                tmp = timing_path.with_suffix(".partial")
+                with tmp.open("w", newline="") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(("host", "dp_rank", "forward_iter", "batch_size",
+                                     "event", "monotonic_ns", "approx_unix_ns"))
+                    for iteration, marks in timing_rows:
+                        for event, ts in marks:
+                            writer.writerow((hostname, rank, iteration, target, event,
+                                             ts, ts + clock_offset))
+                tmp.replace(timing_path)
             pending = path.with_suffix(".partial")
             pending.write_text(json.dumps(samples))
             pending.replace(path)
@@ -171,6 +268,8 @@ def main(argv=None):
     parser.add_argument("--measure-steps", type=int, default=60)
     parser.add_argument("--bench-profile-steps", type=int, default=0)
     parser.add_argument("--bench-profile-dp-rank", type=int, default=0)
+    parser.add_argument("--bench-host-timing", action="store_true",
+                        help="Write buffered scheduler and CPU collective timestamps per DP rank")
     parser.add_argument("--assumed-acceptance", type=float, default=0.75)
     parser.add_argument("--bench-seed", type=int, default=42)
     parser.add_argument("--run-dir", type=Path, required=True, help="Fresh shared directory per launch")
@@ -198,6 +297,7 @@ def main(argv=None):
     (folder / f"launch-node-{cfg.node_rank}").touch(exist_ok=False)
     os.environ["DSV41_DECODE_RUN_DIR"] = str(folder)
     os.environ["DSV41_DECODE_BATCH"] = str(args.decode_batch_size_per_dp)
+    os.environ["DSV41_BENCH_HOST_TIMING"] = str(int(args.bench_host_timing))
     os.environ["DSV41_BENCH_PROFILE_STEPS"] = str(args.bench_profile_steps)
     os.environ["DSV41_BENCH_PROFILE_RANK"] = str(args.bench_profile_dp_rank)
     os.environ["DSV41_BENCH_PROFILE_SKIP"] = str(args.warmup_steps + args.measure_steps + 1)
