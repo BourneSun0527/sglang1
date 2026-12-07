@@ -40,6 +40,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
@@ -140,9 +141,15 @@ class DSparkAttention(MqaAttentionBase):
 
         self.alt_streams = alt_streams
         self._is_npu_arch22 = is_npu_arch22()
-        self._use_npu_bf16_wo_a = (
-            self.is_dsv41 and envs.SGLANG_NPU_DSPARK_BF16_WO_A.get() and is_npu_arch35()
-        )
+        self._npu_wo_a_bmm = None
+        if (
+            self.is_dsv41
+            and envs.SGLANG_NPU_DSPARK_BF16_WO_A.get()
+            and is_npu_arch35()
+        ):
+            import torch_npu
+
+            self._npu_wo_a_bmm = torch_npu.npu_transpose_batchmatmul
         self._multi_stream_bs_limit = 128 if get_platform().is_blackwell else 64
         if _is_npu:
             self.register_buffer(
@@ -361,8 +368,7 @@ class DSparkAttention(MqaAttentionBase):
                 qk_nope_dim=o.shape[-1] - rd,
             )
 
-        o = self._project_wo_a(o, q.dtype, forward_batch.forward_mode)
-        value = o.reshape(o.shape[0], o.shape[1] * o.shape[2])
+        value = self._project_wo_a(o, q.dtype, forward_batch.forward_mode).flatten(1)
         out, _ = self.wo_b(value, skip_all_reduce=defer_all_reduce)
         return (
             mhc.AttnOutput(out)
@@ -371,10 +377,13 @@ class DSparkAttention(MqaAttentionBase):
         )
 
     def _project_wo_a(
-        self, output: torch.Tensor, dtype: torch.dtype, forward_mode
+        self,
+        attention: torch.Tensor,
+        output_dtype: torch.dtype,
+        forward_mode: ForwardMode,
     ) -> torch.Tensor:
-        tokens, heads, head_dim = output.shape
-        grouped = output.view(
+        tokens, heads, head_dim = attention.shape
+        grouped = attention.view(
             tokens, self.n_local_groups, heads * head_dim // self.n_local_groups
         )
         weight = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
@@ -386,25 +395,26 @@ class DSparkAttention(MqaAttentionBase):
                 is_target_verify=forward_mode.is_target_verify(),
                 fast_path=self.is_dsv41,
             )
+        npu_bmm = self._npu_wo_a_bmm
         if (
-            self._use_npu_bf16_wo_a
-            and grouped.shape[0] > 0
-            and grouped.dtype == weight.dtype == dtype == torch.bfloat16
+            npu_bmm is not None
+            and tokens > 0
+            and grouped.dtype == weight.dtype == output_dtype == torch.bfloat16
             and grouped.is_contiguous()
             and weight.is_contiguous()
         ):
-            import torch_npu
-
-            # [T, G, K] x [G, R, K] -> [T, G, R]. Keep the output
-            # token-major so WoB can flatten the last two dimensions.
-            return torch_npu.npu_transpose_batchmatmul(
+            # Groups are the BMM batch axis. The input permutations expose
+            # [G, T, K] and [G, K, R]; the output returns [T, G, R] for WoB.
+            return npu_bmm(
                 grouped,
                 weight,
                 perm_x1=(1, 0, 2),
                 perm_x2=(0, 2, 1),
                 perm_y=(1, 0, 2),
             )
-        return torch.einsum("tgd,grd->tgr", grouped.float(), weight.float()).to(dtype)
+        return torch.einsum("tgd,grd->tgr", grouped.float(), weight.float()).to(
+            output_dtype
+        )
 
     @staticmethod
     def accepts_mxfp8_swizzled_input():
