@@ -52,11 +52,13 @@ def _topk():
 @functools.cache
 def _candidate_ops():
     from deepinfer.model_executor.layers.tilelang_ops.candidate_blocks import (
+        candidate_block_max,
         get_candidate_compact_lens,
         restore_candidate_indices_inplace,
     )
 
     return (
+        candidate_block_max,
         get_candidate_compact_lens,
         restore_candidate_indices_inplace,
     )
@@ -233,8 +235,7 @@ def _publish_candidates(
     topk_blocks: int,
     out: torch.Tensor,
 ) -> None:
-    from .dsv41_candidate_blocks import candidate_block_max
-
+    candidate_block_max, _, _ = _candidate_ops()
     block_scores, valid_blocks = candidate_block_max(p_sum, klen, block_size)
     _topk()(
         block_scores,
@@ -312,7 +313,7 @@ def prefill_topk(
     kv = (k_fp4, k_sf)
     dg = _dg()
     topk_fn = _topk()
-    get_candidate_compact_lens, restore = _candidate_ops()
+    candidate_block_max, get_candidate_compact_lens, restore = _candidate_ops()
 
     published = None
     if cfg is not None:
@@ -471,7 +472,7 @@ def decode_topk(
 
     dg = _dg()
     topk_fn = _topk()
-    get_candidate_compact_lens, restore = _candidate_ops()
+    candidate_block_max, get_candidate_compact_lens, restore = _candidate_ops()
     convert_kv_index = _convert_kv_index()
 
     cfg = _candidate_cfg(indexer)
