@@ -24,6 +24,10 @@ _is_npu = is_npu()
 _is_musa = is_musa()
 _is_xpu = is_xpu()
 
+if _is_npu:
+    from sglang.srt.hardware_backend.npu.utils import is_ascend_950
+
+
 if _is_cpu:
     from sgl_kernel import (
         assign_draft_cache_locs_contiguous_cpu,
@@ -640,10 +644,25 @@ def assign_extend_cache_locs_uniform_func(
             and swa_out.is_contiguous()
             and swa_v2p.is_contiguous()
         )
-    if _is_cuda or _is_hip or _is_musa or _is_xpu:
+    # DSpark supplies both outputs when prepare-inputs-once is enabled.
+    # The NPU allocator contract still expects int32 virtual locs.
+    fuse_npu = (
+        _is_npu
+        and full_v2p is None
+        and positions_out is not None
+        and anchor_out is not None
+        and anchor_src is not None
+        and anchor_src.is_contiguous()
+        and req_pool_indices.is_contiguous()
+        and start_offset.is_contiguous()
+        and req_to_token.is_contiguous()
+        and positions_out.is_contiguous()
+        and is_ascend_950()
+    )
+    if _is_cuda or _is_hip or _is_musa or _is_xpu or fuse_npu:
         out_cache_loc = torch.empty(
             (batch_size * draft_token_num,),
-            dtype=torch.int64,
+            dtype=torch.int32 if fuse_npu else torch.int64,
             device=device,
         )
         assign_extend_cache_locs_uniform[(batch_size,)](
