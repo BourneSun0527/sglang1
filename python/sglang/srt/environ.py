@@ -1733,6 +1733,12 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_DECODE_SHARED_EXPERT = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
+    # Ascend: let the Mega-mHC boundary kernel write the next sublayer's input a
+    # second time as MXFP8, into the MegaMoE EP buffer rows or into a scratch
+    # pair the fused DSv4.1 QKV kernel reads, instead of running a separate
+    # npu_dynamic_mx_quant (plus, for MegaMoE, two copies into that buffer).
+    # Requires a DeepGEMM-Ascend whose mega_mhc takes y_fp8/y_gemm_sf/y_routed_sf.
+    SGLANG_OPT_NPU_MHC_MXFP8_HANDOFF = EnvBool(True)
 
     # ===================================================================
     # Top-k kernels
@@ -2161,10 +2167,18 @@ class Envs:
     # the NPU capture is still validated operator by operator, so it stays off
     # unless asked for.  A failed capture disables it and falls back to eager.
     SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_NPU = EnvBool(False)
+    SGLANG_NPU_DECODER_TAIL_GRAPH_CAPTURE_QUEUE_SWITCH = EnvBool(False)
+    SGLANG_NPU_DECODER_TAIL_GRAPH_ON_DEMAND = EnvBool(False)
+    SGLANG_NPU_DECODER_TAIL_GRAPH_PRESERVE_MHC_STATE = EnvBool(False)
+    # Optional per-rank parent chunk limit for eager Ascend tail capture.
+    SGLANG_NPU_DECODER_TAIL_GRAPH_MAX_PREFILL_CHUNK_ROWS = EnvInt(0)
     # Capture V4.1 tail KV store, QLI/QSLI indexers and MQSMLA attention inside
     # the eager NPU tail graph over fixed exact-window replay metadata (1 unbroken
     # segment instead of 20 per-layer breaks). Set to 0 to keep attention at breaks.
     SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_CAPTURE_ATTENTION = EnvBool(True)
+    SGLANG_NPU_TAIL_GRAPH_EXACT_MULTI_REQUEST = EnvBool(False)
+    SGLANG_NPU_TAIL_GRAPH_EXACT_MIN_ROWS = EnvInt(0)
+    SGLANG_NPU_TAIL_GRAPH_EXACT_MAX_ROWS = EnvInt(0)
     # Keep the tail layers' side streams (MoE / attention overlap) inside the
     # row-bucket graphs.  Off by default: a captured segment freezes every fork
     # and join as graph events, and at 128 rows per layer the overlap cannot pay
@@ -2228,7 +2242,10 @@ class Envs:
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
     SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE = EnvBool(False)
     SGLANG_NPU_PREFILL_ENGRAM_EXACT_WORKSPACE = EnvBool(False)
+    SGLANG_NPU_PREFILL_MHC_REUSE_FP32 = EnvBool(False)
+    SGLANG_NPU_EXPERIMENT_PREFILL_NATIVE_WQKV_REUSE = EnvBool(False)
     SGLANG_NPU_EXPERIMENT_DEEPGEMM_PREFILL_TILING = EnvBool(False)
+    SGLANG_NPU_EXPERIMENT_DEFER_PREFILL_FENCE = EnvBool(False)
     SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE = EnvBool(False)
     # Start NPU MemFabric Engram host-table lookups on a side stream before
     # layer 0. Off by default: pre-staging every Engram layer holds extra HBM

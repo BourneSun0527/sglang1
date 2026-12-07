@@ -28,15 +28,21 @@ def mhc_mega_boundary(
     sinkhorn_iters,
     y_fp8=None,
     y_gemm_sf=None,
+    y_routed_sf=None,
     moe_input=None,
 ):
     """Update the residual, collapse with carried pre, and compute next stats.
 
     The collapse uses ``pre`` from the preceding sublayer, not the new pre
     produced from the updated residual. Preserve this DSv4.1 shifted ordering.
-    Used by the opt-in SM10x prefill path. Before CUDA graph capture, warm up
-    on the capture stream to initialize DeepGEMM's per-stream barriers.
-    ``y_fp8`` / ``y_gemm_sf`` also receive the normed rows as a DeepGEMM MXFP8 pair.
+    Used by the opt-in SM10x prefill path and by Ascend decode. Before CUDA
+    graph capture, warm up on the capture stream to initialize DeepGEMM's
+    per-stream barriers.
+
+    ``y_fp8`` also receives the normed rows as MXFP8, with its UE8M0 scales in
+    exactly one destination: ``y_gemm_sf`` (column-major, DeepGEMM consumers) or
+    ``y_routed_sf`` (row-major, MegaMoE consumers). ``moe_input`` carries both
+    the routed and the shared scale destinations of a CUDA MegaMoE buffer.
     """
     rows, hidden = x.shape
     hc = residual.shape[1]
@@ -45,10 +51,11 @@ def mhc_mega_boundary(
     next_pre = torch.empty((rows, hc, 1), device=x.device, dtype=torch.float32)
     next_post = torch.empty_like(next_pre)
     next_comb = torch.empty_like(comb)
-    y_routed_sf = y_shared_sf = None
+    y_shared_sf = None
     shared_sf_block_m = 0
     if moe_input is not None:
         assert y_fp8 is None
+        assert y_routed_sf is None
         y_fp8, y_routed_sf, y_shared_sf, shared_sf_block_m = moe_input
     deep_gemm.mega_mhc(
         x=x,

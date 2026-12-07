@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from inspect import signature
 from types import ModuleType
@@ -18,6 +20,64 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+class _PrefillWorkspaceFence:
+    """Track the last use of the symmetric buffer within one eager forward."""
+
+    def __init__(self):
+        self.event = None
+        self.group = None
+
+    def record(self, stream, group):
+        if self.group is not None:
+            raise RuntimeError("Next MegaMoE workspace use missed its completion fence")
+        if self.event is None:
+            self.event = torch.npu.Event()
+            _log_deferred_fence()
+        self.event.record(stream)
+        self.group = group
+
+    def wait(self):
+        if self.group is None:
+            return
+        # The event waits for this rank's kernel. The CPU barrier waits for
+        # every other rank's event, so their remote reads have finished too.
+        # Later attention work on this stream stays in flight.
+        self.event.synchronize()
+        dist.barrier(group=self.group)
+        self.group = None
+
+
+@lru_cache(maxsize=1)
+def _log_deferred_fence():
+    logger.info("MegaMoE Prefill defers its workspace fence until the next writer")
+
+
+_workspace_fence = ContextVar("deepgemm_prefill_workspace_fence", default=None)
+
+
+@contextmanager
+def defer_prefill_workspace_fence():
+    """Defer the last tile's peer fence until the next buffer writer."""
+    fence = _PrefillWorkspaceFence()
+    token = _workspace_fence.set(fence)
+    try:
+        yield
+    except BaseException:
+        # Do not enter a collective during rank-local error cleanup.
+        raise
+    else:
+        fence.wait()
+    finally:
+        _workspace_fence.reset(token)
+
+
+def wait_prefill_workspace_fence():
+    """Wait at the next writer or before another collective or graph replay."""
+    fence = _workspace_fence.get()
+    if fence is not None:
+        fence.wait()
 
 
 @lru_cache(maxsize=1)
@@ -164,17 +224,29 @@ def pack_shared_weights(shared, routed_post_scale: float) -> PackedSharedExpert:
 def _stage_tile(x, topk_ids, topk_weights, sym_buffer) -> None:
     rows = x.shape[0]
     if rows:
-        quant, scales = torch.ops.npu.npu_dynamic_mx_quant(
-            x.contiguous(),
-            axis=1,
-            round_mode="rint",
-            dst_type=torch.float8_e4m3fn,
-            block_size=32,
-            scale_alg=None,
+        # The Mega-mHC epilogue may already have written these exact rows as
+        # MXFP8 into this buffer, which removes both the quantize and the two
+        # copies below. Anything it did not fill falls back to quantizing here.
+        from sglang.srt.hardware_backend.npu.dsv4.mxfp8_handoff import (
+            fallback_scale_alg,
+            take,
         )
-        sym_buffer.x[:rows].copy_(quant)
-        scale_dst = sym_buffer.x_sf[:rows]
-        scale_dst.copy_(scales.contiguous().view(scale_dst.dtype).view_as(scale_dst))
+
+        staged = take(x, buffer=sym_buffer, routed=True)
+        if staged is None:
+            quant, scales = torch.ops.npu.npu_dynamic_mx_quant(
+                x.contiguous(),
+                axis=1,
+                round_mode="rint",
+                dst_type=torch.float8_e4m3fn,
+                block_size=32,
+                scale_alg=fallback_scale_alg(),
+            )
+            sym_buffer.x[:rows].copy_(quant)
+            scale_dst = sym_buffer.x_sf[:rows]
+            scale_dst.copy_(
+                scales.contiguous().view(scale_dst.dtype).view_as(scale_dst)
+            )
         # MegaGate may already have written these rows in place.
         if topk_ids.data_ptr() != sym_buffer.topk_idx.data_ptr():
             sym_buffer.topk_idx[:rows].copy_(topk_ids)
@@ -226,7 +298,10 @@ def run_deepgemm_mega_moe(
             low_latency=state.low_latency,
         )
 
-    if state.tile_count == 1:
+    fence = _workspace_fence.get()
+    if fence is not None and fence.group is not None:
+        raise RuntimeError("MegaMoE workspace is still awaiting peer completion")
+    if state.tile_count == 1 and state.tile_barrier_group is None:
         run_tile(x, state.topk_ids, state.topk_weights, output)
         return output if rows else output[:0]
 
@@ -259,9 +334,11 @@ def run_deepgemm_mega_moe(
                 state.topk_weights,
                 sentinel_output,
             )
-        # Finish the local kernel, then wait for every peer to finish reading
-        # the shared buffer. The next layer can reuse it too, so the last tile
-        # needs the same fence as the earlier tiles.
-        stream.synchronize()
-        dist.barrier(group=state.tile_barrier_group)
+        # Intermediate tiles reuse the workspace immediately. The last tile
+        # can defer its fence because the next layer starts with attention.
+        if fence is not None and tile_index + 1 == state.tile_count:
+            fence.record(stream, state.tile_barrier_group)
+        else:
+            stream.synchronize()
+            dist.barrier(group=state.tile_barrier_group)
     return output if rows else output[:0]
