@@ -28,6 +28,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     Dsv4PrefillGraphMetadata,
     Dsv41PrefillGraphMetadata,
 )
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import use_deepinfer_index_k
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
 from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
     NPURequestWindowController,
@@ -1850,10 +1851,6 @@ class LowRatioCompressAscendBackendMixin:
         fm = self.forward_metadata
         if indexer.owns_k and store_index_k:
             self._dsv41_index_k_store(layer, latent)
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
-            use_deepinfer_index_k,
-        )
-
         if use_deepinfer_index_k():
             from sglang.srt.hardware_backend.npu.dsv4.dsv41_deepinfer_indexer import (
                 decode_topk,
@@ -2051,10 +2048,6 @@ class LowRatioCompressAscendBackendMixin:
             pool.set_compress_buffer(layer.layer_id, cache_index, index_k, None, True)
             return
         ds41 = _ds41_ops()
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
-            use_deepinfer_index_k,
-        )
-
         # Keep the NZ cast inside the traced region: hoisting it into a cached
         # attribute makes aclgraph clone an NZ graph input back to ND.
         prologue_kwargs = dict(
@@ -2094,11 +2087,18 @@ class LowRatioCompressAscendBackendMixin:
         """
 
         indexer = layer.indexer
+        a5 = is_npu_arch35()
         if index_q_b is not None:
-            # The fused v41f kernel already projected the indexer Q (the
-            # trailing index_q_dim columns of its 36864-wide q_b output). It is
-            # a split view with the q_b row stride, so materialize it first.
-            q = index_q_b.contiguous()
+            # The Ascend fused transform can read the v41f projection's
+            # trailing columns with their original token stride.
+            q = index_q_b
+            if (
+                not a5
+                or not use_deepinfer_index_k()
+                or q.stride(-1) != 1
+                or q.stride(0) % 16
+            ):
+                q = q.contiguous()
             t = q.shape[0]
         else:
             t = q_lora.shape[0]
@@ -2107,7 +2107,7 @@ class LowRatioCompressAscendBackendMixin:
         # Native bf16: the DeepInfer MQA logits kernels require bf16 weights and
         # the cannbot QLI/QSLI callers cast to fp32 at their call sites.
         w = indexer.head_weights(x).view(-1, indexer.n_heads)
-        if not is_npu_arch35():
+        if not a5:
             cos, sin = rope_cos_sin(
                 layer.freqs_cis,
                 getattr(layer, "rotary_emb", None),
@@ -2366,7 +2366,9 @@ class LowRatioCompressAscendBackendMixin:
         scored = indices.view(t, topk).to(torch.int32)
         return scored
 
-    def _dsv41_qli_kv_lens(self, forward_batch: ForwardBatch) -> torch.Tensor:
+    def _dsv41_qli_kv_lens(
+        self, forward_batch: ForwardBatch, *, dtype: torch.dtype = torch.int64
+    ) -> torch.Tensor:
         """Per-request FINAL KV length for the QLI/QSLI ``seqused_k`` bound.
 
         The compressed K length is ``final_len // ratio`` where final_len
@@ -2381,18 +2383,18 @@ class LowRatioCompressAscendBackendMixin:
         """
         local_lens = getattr(self.forward_metadata, "dsv41_cp_kv_lens", None)
         if local_lens is not None:
-            return local_lens.to(torch.int64)
+            return local_lens.to(dtype)
         mode = getattr(forward_batch, "forward_mode", None)
         if mode is None or not mode.is_target_verify():
-            return forward_batch.seq_lens.to(torch.int64)
+            return forward_batch.seq_lens.to(dtype)
         bs = int(forward_batch.batch_size)
         # Graph-refreshed device inputs only: the seq refresh writes the final
         # lengths into the captured buffer (replay: _refresh_graph_seq_metadata;
         # eager: init_forward_metadata) before the layers run.
         final = getattr(self.forward_metadata, "actual_seq_lengths_kv", None)
         if final is not None and 0 < bs <= int(final.numel()):
-            return final[:bs].to(torch.int64)
-        return forward_batch.seq_lens.to(torch.int64)
+            return final[:bs].to(dtype)
+        return forward_batch.seq_lens.to(dtype)
 
     def _dsv41_actual_seq_lens_kv(self, forward_batch: ForwardBatch) -> torch.Tensor:
         """Eager final KV lengths, device-only (the AICPU metadata chain must
@@ -2411,8 +2413,7 @@ class LowRatioCompressAscendBackendMixin:
         lengths so it does not depend on the compress-metadata pass running
         first.
         """
-        if not is_npu_arch35():
-            # arch22 LI V2/V3 and SLI do not consume a metadata tensor.
+        if not is_npu_arch35() or use_deepinfer_index_k():
             return {}
         fm = self.forward_metadata
         if kv_lens is None:
@@ -2455,6 +2456,8 @@ class LowRatioCompressAscendBackendMixin:
         caller decides.  Keeping this pure lets both paths share one formula
         instead of relying on ``ForwardMetadata`` side effects.
         """
+        if use_deepinfer_index_k():
+            return {}
         ds41 = _ds41_ops()
         out: dict = {}
         for ratio in self._dsv41_plain_qli_ratios():
@@ -3836,6 +3839,8 @@ class LowRatioCompressAscendBackendMixin:
                     buf = torch.zeros_like(probe)
                     self.graph_metadata[key] = buf
                 metadata.kernel_metadata[f"{attention_type}_metadata"] = buf
+        if use_deepinfer_index_k():
+            return
         for ratio in self._dsv41_low_ratios():
             probe = ds41.quant_lightning_indexer_metadata_dsl(
                 cu_seqlens_q=cu_seqlens_q,
@@ -4979,6 +4984,10 @@ class DeepseekV4AscendAttnBackend(
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         fm = self.forward_metadata
+        state = getattr(forward_batch, "dsv41_deepinfer_mqa_state", None)
+        if state is not None:
+            # Capture the first gather again after warming up this batch.
+            state[1].clear()
         controller = self.request_window_controller
         layout = getattr(fm, "request_window_layout", None)
         window_in_graph = (
