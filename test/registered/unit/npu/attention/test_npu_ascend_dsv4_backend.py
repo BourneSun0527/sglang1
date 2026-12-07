@@ -96,16 +96,24 @@ class TestVerifyMetadataStream(unittest.TestCase):
         backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
         backend._dsv4_graph_tokens_per_req = 1
         batch = SimpleNamespace(
+            batch_size=2,
             forward_mode=ForwardMode.TARGET_VERIFY,
             positions=torch.tensor([11, 0], dtype=torch.int64),
             out_cache_loc=torch.tensor([511, -1], dtype=torch.int32),
         )
+        ratio_one = torch.empty(2, dtype=torch.int32)
+        ratio_two = torch.empty_like(ratio_one)
+        residual = torch.empty_like(ratio_one)
         fm = backend.forward_metadata = SimpleNamespace(
             dsv41_verify_metadata_in_graph=True,
             dsv41_verify_metadata_multi_stream=True,
             request_window_layout=object(),
             seqused=torch.tensor([1, 0], dtype=torch.int32),
-            actual_seq_lengths_kv=torch.tensor([12, 1], dtype=torch.int32),
+            actual_seq_lengths_kv=torch.tensor([13, 1], dtype=torch.int32),
+            dsv41_verify_index_lengths={
+                1: (ratio_one, None),
+                2: (ratio_two, residual),
+            },
         )
         controller = backend.request_window_controller = MagicMock()
         npu = MagicMock()
@@ -149,7 +157,11 @@ class TestVerifyMetadataStream(unittest.TestCase):
                 ],
             )
             side.wait_stream.assert_called_once_with(current)
-            self.assertEqual(build_index.call_args.kwargs["kv_lens"].tolist(), [12, 0])
+            # Dispatch gets zero for the idle row. Compute still sees its sentinel.
+            self.assertEqual(build_index.call_args.kwargs["kv_lens"].tolist(), [13, 0])
+            self.assertEqual(ratio_one.tolist(), [13, 1])
+            self.assertEqual(ratio_two.tolist(), [6, 0])
+            self.assertEqual(residual.tolist(), [1, 1])
             current.wait_event.assert_not_called()
             backend._join_verify_attention_metadata()
             backend._join_verify_attention_metadata()
@@ -163,14 +175,29 @@ class TestVerifyMetadataStream(unittest.TestCase):
             # An index-first or unused fork only needs the later event.
             current.wait_event.reset_mock()
             side.record_event.side_effect = [attention_ready, index_ready]
+            fm.actual_seq_lengths_kv.copy_(torch.tensor([84, 129]))
+            fm.seqused.fill_(1)
             backend.init_forward_metadata_in_graph(batch)
             backend.join_verify_index_metadata()
             backend._join_verify_attention_metadata()
             current.wait_event.assert_called_once_with(index_ready)
+            lengths, remainder = backend._dsv41_index_input_lengths(
+                batch, 2, with_residual=True
+            )
+            self.assertIs(lengths, ratio_two)
+            self.assertIs(remainder, residual)
+            self.assertEqual(lengths.tolist(), [42, 64])
+            self.assertEqual(remainder.tolist(), [0, 1])
 
             calls.reset_mock()
             fm.dsv41_verify_metadata_multi_stream = False
+            fm.dsv41_verify_index_lengths = None
             backend.init_forward_metadata_in_graph(batch)
+            lengths, remainder = backend._dsv41_index_input_lengths(
+                batch, 2, with_residual=True
+            )
+            self.assertEqual(lengths.tolist(), [42, 64])
+            self.assertEqual(remainder.tolist(), [0, 1])
             self.assertEqual(
                 [name for name, _, _ in calls.mock_calls],
                 [

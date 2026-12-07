@@ -2119,12 +2119,6 @@ class LowRatioCompressAscendBackendMixin:
                 f"DeepSeek-V4.1 QLI for layer {layer.layer_id} is missing the "
                 "compressed index page table."
             )
-        # seqused_k is the compressed history length, cmp_residual_k its
-        # unfinished-group remainder. Verify must derive both from the batch's
-        # FINAL KV length (it includes the rows this block writes); decode
-        # keeps reading seq_lens. Both are graph inputs refreshed every replay,
-        # never a captured metadata buffer.
-        kv_lens = self._dsv41_qli_kv_lens(forward_batch)
         # Same index_topk the metadata op and the graph buffer are sized with.
         topk = self._dsv4_index_topk
         key = (
@@ -2138,8 +2132,9 @@ class LowRatioCompressAscendBackendMixin:
                 f"DeepSeek-V4.1 QLI for layer {layer.layer_id} has no {key}; the "
                 "kernel-metadata builder must run before the source layers."
             )
-        seqused_k = (kv_lens // ratio).to(torch.int32)
-        cmp_residual_k = None if ratio == 1 else (kv_lens % ratio).to(torch.int32)
+        seqused_k, cmp_residual_k = self._dsv41_index_input_lengths(
+            forward_batch, ratio, with_residual=True
+        )
         self.join_verify_index_metadata()
         result = _ds41_ops().quant_lightning_indexer_dsl(
             q=q_packed,
@@ -2243,7 +2238,9 @@ class LowRatioCompressAscendBackendMixin:
             )
         topk = self._dsv4_index_topk
         pool = self.token_to_kv_pool
-        seqused_k = (self._dsv41_qli_kv_lens(forward_batch) // ratio).to(torch.int32)
+        seqused_k, _ = self._dsv41_index_input_lengths(
+            forward_batch, ratio, with_residual=False
+        )
         self.join_verify_index_metadata()
         indices, _ = _ds41_ops().quant_sparse_lightning_indexer_dsl(
             q=q_packed,
@@ -2303,6 +2300,21 @@ class LowRatioCompressAscendBackendMixin:
         if final is not None and 0 < bs <= int(final.numel()):
             return final[:bs].to(torch.int64)
         return forward_batch.seq_lens.to(torch.int64)
+
+    def _dsv41_index_input_lengths(
+        self, forward_batch: ForwardBatch, ratio: int, *, with_residual: bool
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Read per-bucket verify inputs or derive them for this forward."""
+        bounds = getattr(self.forward_metadata, "dsv41_verify_index_lengths", None)
+        if bounds is not None:
+            lengths, residual = bounds[ratio]
+            return lengths, residual if with_residual else None
+        kv_lens = self._dsv41_qli_kv_lens(forward_batch)
+        lengths = (kv_lens // ratio).to(torch.int32)
+        residual = (
+            (kv_lens % ratio).to(torch.int32) if with_residual and ratio != 1 else None
+        )
+        return lengths, residual
 
     def _dsv41_actual_seq_lens_kv(self, forward_batch: ForwardBatch) -> torch.Tensor:
         """Eager final KV lengths, device-only (the AICPU metadata chain must
@@ -4993,7 +5005,16 @@ class DeepseekV4AscendAttnBackend(
     ) -> None:
         fm = self.forward_metadata
         self._refresh_graph_dsv41_index_page_tables(fm)
-        # QLI needs unclamped final lengths, including zero for idle rows.
+        bounds = fm.dsv41_verify_index_lengths
+        if bounds is not None:
+            # Replays overwrite the bucket's buffers before signaling index-ready.
+            final_lens = self._dsv41_qli_kv_lens(forward_batch)
+            for ratio, (lengths, residual) in bounds.items():
+                lengths.copy_(final_lens // ratio)
+                if residual is not None:
+                    residual.copy_(final_lens % ratio)
+        # Dispatch scheduling uses zero for idle rows. Indexer compute keeps
+        # the graph's original final lengths, including the padding sentinel.
         kv_lens = fm.actual_seq_lengths_kv.masked_fill(fm.seqused == 0, 0)
         self._dsv41_index_kernel_metadata(forward_batch, kv_lens=kv_lens)
 
@@ -5114,6 +5135,21 @@ class DeepseekV4AscendAttnBackend(
             # Keep this graph path scoped to a single pipeline stage.
             and get_parallel().pp_size == 1
         )
+        metadata.dsv41_verify_index_lengths = None
+        if (
+            metadata.dsv41_verify_metadata_multi_stream
+            and get_parallel().attn_cp_size == 1
+        ):
+            # CP can supply layer-local KV lengths; share only one global view.
+            metadata.dsv41_verify_index_lengths = {
+                ratio: (
+                    torch.empty(bs, dtype=torch.int32, device=device),
+                    torch.empty(bs, dtype=torch.int32, device=device)
+                    if ratio != 1
+                    else None,
+                )
+                for ratio in self._dsv41_low_ratios()
+            }
         metadata.kernel_metadata = {}
         if (
             not is_npu_arch35()
