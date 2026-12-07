@@ -2182,10 +2182,18 @@ class KVCacheConfigurator:
             pool_cls = DSV4NPUTokenToKVPool
             kv_layout_kwargs = {}
             if self.is_draft_worker:
-                # Draft rows are read by the V4 sparse-attention op, so pin the
-                # pool generation instead of relying on ``compression_ratios``
-                # having been emptied to ``[0] * layers`` above.
-                kv_layout_kwargs = {"npu_window_generation": "v4"}
+                from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+                use_528b = (
+                    envs.SGLANG_NPU_DSPARK_SWA_528B.get()
+                    and is_npu_arch35()
+                    and self.spec_algorithm is not None
+                    and self.spec_algorithm.is_dspark()
+                    and self.model_config.hf_config.model_type == "deepseek_v41"
+                )
+                kv_layout_kwargs = {
+                    "npu_window_generation": "v41" if use_528b else "v4"
+                }
         else:
             pool_cls = DeepSeekV4TokenToKVPool
             kv_layout, compressed_kv_layout = select_dsv4_kv_layout()

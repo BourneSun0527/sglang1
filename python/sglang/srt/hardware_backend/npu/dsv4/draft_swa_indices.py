@@ -1,0 +1,87 @@
+"""Build physical FlashMLA slots for a block-noncausal DSpark window."""
+
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _build_draft_swa_slots(
+    seq_lens,
+    req_pool_indices,
+    valid_from,
+    page_table,
+    slots_out,
+    lengths_out,
+    batch_size,
+    page_row_stride,
+    num_pages,
+    WINDOW: tl.constexpr,
+    DRAFT_WIDTH: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    SPARSE_WIDTH: tl.constexpr,
+):
+    query = tl.program_id(0)
+    request = query // DRAFT_WIDTH
+    live = request < batch_size
+    columns = tl.arange(0, SPARSE_WIDTH)
+    prefix_len = tl.load(seq_lens + request, mask=live, other=0).to(tl.int32)
+    start = tl.maximum(prefix_len - WINDOW, 0)
+    if valid_from is not None:
+        pool_slot = tl.load(req_pool_indices + request, mask=live, other=0)
+        start = tl.maximum(
+            start, tl.load(valid_from + pool_slot, mask=live, other=0).to(tl.int32)
+        )
+    window_len = tl.maximum(prefix_len - start, 0)
+    length = tl.where(prefix_len > 0, window_len + DRAFT_WIDTH, 0)
+
+    # Every query in the draft block sees the same prefix window and block.
+    position = tl.where(
+        columns < window_len, start + columns, prefix_len + columns - window_len
+    )
+    logical_page = position // PAGE_SIZE
+    page = tl.load(
+        page_table + request * page_row_stride + logical_page,
+        mask=(columns < length) & (logical_page < num_pages),
+        other=-1,
+    )
+    physical = tl.where(page >= 0, page * PAGE_SIZE + position % PAGE_SIZE, -1)
+    tl.store(slots_out + query * SPARSE_WIDTH + columns, physical)
+    tl.store(lengths_out + query, length)
+
+
+def build_draft_swa_slots(
+    seq_lens: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    valid_from: torch.Tensor | None,
+    page_table: torch.Tensor,
+    slots_out: torch.Tensor,
+    lengths_out: torch.Tensor,
+    *,
+    window: int,
+    draft_width: int,
+    page_size: int,
+) -> None:
+    """Fill [queries, 1, sparse_width] slots and [queries, 1] lengths in place.
+
+    The graph bucket owns both output buffers. The live sequence lengths exclude
+    request padding. Extra query rows get zero length and only -1 slots.
+    The page table has one row per request and contiguous page IDs within each row.
+    """
+    if slots_out.shape[0] == 0:
+        return
+    _build_draft_swa_slots[(slots_out.shape[0],)](
+        seq_lens,
+        req_pool_indices,
+        valid_from,
+        page_table,
+        slots_out,
+        lengths_out,
+        seq_lens.numel(),
+        page_table.stride(0),
+        page_table.shape[1],
+        window,
+        draft_width,
+        page_size,
+        slots_out.shape[-1],
+    )
