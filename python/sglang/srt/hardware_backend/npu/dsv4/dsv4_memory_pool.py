@@ -51,16 +51,23 @@ from sglang.srt.runtime_context import get_schedule
 
 @triton.jit
 def _store_draft_e8m0_kv(
-    values, scales, slots, cache, payload: tl.constexpr, groups: tl.constexpr
+    values,
+    scales,
+    slots,
+    cache,
+    VALUES_PER_ROW: tl.constexpr,
+    SCALES_PER_ROW: tl.constexpr,
 ):
     row = tl.program_id(0)
     slot = tl.load(slots + row).to(tl.int64)
     if slot >= 0:
-        cache_row = cache + slot * (payload + groups)
-        k = tl.arange(0, payload)
-        g = tl.arange(0, groups)
-        tl.store(cache_row + k, tl.load(values + row * payload + k))
-        tl.store(cache_row + payload + g, tl.load(scales + row * groups + g))
+        cache_row = cache + slot * (VALUES_PER_ROW + SCALES_PER_ROW)
+        k = tl.arange(0, VALUES_PER_ROW)
+        g = tl.arange(0, SCALES_PER_ROW)
+        tl.store(cache_row + k, tl.load(values + row * VALUES_PER_ROW + k))
+        tl.store(
+            cache_row + VALUES_PER_ROW + g, tl.load(scales + row * SCALES_PER_ROW + g)
+        )
 
 
 class NPUDeepSeekV4SingleKVPool(DeepSeekV4SingleKVPool):
@@ -1200,7 +1207,8 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
     def _write_draft_e8m0_kv(
         buf: torch.Tensor, cache_2d: torch.Tensor, slot_mapping: torch.Tensor
     ) -> None:
-        rows, payload = cache_2d.shape
+        """Write 528-byte SWA rows from dense keys and flattened slot IDs."""
+        rows, values_per_row = cache_2d.shape
         if rows == 0:
             return
         # CEIL matches the existing KV writer's round_scale=True.
@@ -1210,10 +1218,10 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         _store_draft_e8m0_kv[(rows,)](
             values.view(torch.uint8),
             scales.view(torch.uint8),
-            slot_mapping.reshape(-1).contiguous(),
+            slot_mapping,
             buf.view(torch.uint8),
-            payload,
-            payload // 32,
+            values_per_row,
+            values_per_row // NPUDSV4KVLayout.V41_SWA_FP8.quant_group,
         )
 
     def _write_dsv41_e8m0_kv(
