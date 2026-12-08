@@ -6360,6 +6360,18 @@ class DeepseekV4AscendAttnBackend(
         self.forward_metadata = fm
         return True
 
+    def enable_early_verify_metadata(self) -> None:
+        """Called by the target verify runner whose own predicate stages the
+        metadata early (stage on a side stream beside the draft graph, take at
+        the verify replay). The NPU verify bucket's window refresh already runs
+        in the metadata glue body (``fm.window_in_graph=False``) and the
+        runner's staged take reuses the same glue key, so capture and replay
+        agree on which metadata object the graph reads without any NPU
+        capture-time change; the flag records the mode for parity with the
+        CUDA backend."""
+        self.builds_verify_metadata_early = True
+        logger.info("Target verify metadata staged outside the verify graph.")
+
     def _refresh_dsv4_graph_replay(self, ctx) -> None:
         """Replay refresh pipeline in dependency order: shared request bank
         and sequence lengths, generation page tables, mode-specific rows, then

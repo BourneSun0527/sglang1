@@ -668,9 +668,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         ) and not self.ragged_verify_mode
         # SGLANG_OPT_DSV41_TARGET_METADATA_EARLY: the verify's inputs and metadata glue
         # graph run on a side stream beside the draft graph (stage_verify_metadata_early).
+        _early_blocker = self._early_verify_metadata_blocker()
         self._early_verify_metadata: Optional[EarlyVerifyMetadata] = (
             EarlyVerifyMetadata(device=self.device, log_every=10000)
-            if self._wants_early_verify_metadata()
+            if _early_blocker is None
             and self._target_metadata_glue
             and self.model_runner.lora_manager is None
             else None
@@ -681,6 +682,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 "Target verify metadata staged on a side stream beside the draft graph "
                 "for variants %s.",
                 sorted(DSV41_EARLY_VERIFY_VARIANTS),
+            )
+        elif (
+            _early_blocker is not None
+            and _early_blocker != "flag-off"
+            and self._target_metadata_glue
+        ):
+            logger.info(
+                "Early verify metadata staging off: %s.", _early_blocker
             )
 
         # --- capture --------------------------------------------------
@@ -1965,27 +1974,45 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if n < bs:
             self._verify_checkpoint_ids[n:bs].zero_()
 
+    def _early_verify_metadata_blocker(self) -> Optional[str]:
+        """First reason the early verify metadata cannot stage, or None if all
+        gates pass. Only meaningful for a non-draft target-verify runner; the
+        construction site logs the blocker so gate skips are visible in the
+        server log instead of a silent no-op."""
+        device_type = torch.device(self.model_runner.device).type
+        if not envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get():
+            return "flag-off"
+        if self.capture_forward_mode != ForwardMode.TARGET_VERIFY:
+            return "capture-mode"
+        if self.model_runner.is_draft_worker:
+            return "draft-worker"
+        if not self.model_runner.spec_algorithm.is_dspark():
+            return "spec-algorithm"
+        if self.ragged_verify_mode:
+            return "ragged-verify"
+        if device_type not in ("cuda", "npu"):
+            return "device"
+        # Upstream (CUDA) excludes attn-dp and gathered buffers: their
+        # interactions are untested there. On NPU both exclusions are lifted:
+        # the staging closure {req_pool_indices, positions, out_cache_loc} is
+        # dp-local scheduler output -- the gathered buffer gathers tokens for
+        # the dense-MLP TP gather and never touches the attention-metadata
+        # path -- and the DSV4.1 box recipe requires dp attention with DeepEP,
+        # so keeping either exclusion would make this port dead code on the
+        # target hardware. The metadata glue graph already runs under this
+        # recipe (all DP ranks), and the staging closure is per-rank.
+        if device_type != "npu" and get_parallel().attn_dp_enabled:
+            return "attn-dp"
+        if device_type != "npu" and self.require_gathered_buffer:
+            return "gathered-buffer"
+        if self.enable_two_batch_overlap:
+            return "two-batch-overlap"
+        return None
+
     def _wants_early_verify_metadata(self) -> bool:
         """SGLANG_OPT_DSV41_TARGET_METADATA_EARLY, from facts fixed before the buffers
         are shared."""
-        device_type = torch.device(self.model_runner.device).type
-        return (
-            envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get()
-            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
-            and not self.model_runner.is_draft_worker
-            and self.model_runner.spec_algorithm.is_dspark()
-            and not self.ragged_verify_mode
-            and device_type in ("cuda", "npu")
-            # Upstream excludes CUDA attn-dp (its gathered-buffer interaction is
-            # untested there). The NPU A5 staging is per-rank: every DP rank
-            # captures its own verify graphs and stages its own local-batch
-            # metadata, and the glue replay body reads per-rank buffers only,
-            # while the DSV4.1 box recipe requires dp attention -- keeping the
-            # exclusion would make this port dead code on the target hardware.
-            and (device_type == "npu" or not get_parallel().attn_dp_enabled)
-            and not self.require_gathered_buffer
-            and not self.enable_two_batch_overlap
-        )
+        return self._early_verify_metadata_blocker() is None
 
     def _glue_key(self, bs: int, actual_mode: str, attention_variant) -> tuple:
         # actual_forward_mode belongs in the key even though the captured graph always
