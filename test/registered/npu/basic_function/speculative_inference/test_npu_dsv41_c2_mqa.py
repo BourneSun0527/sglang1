@@ -10,7 +10,9 @@ from sglang.srt.hardware_backend.npu.dsv4 import dsv41_c2_mqa
 from sglang.srt.hardware_backend.npu.dsv4.dsv41_c2_mqa import (
     c2_decode_topk,
     c2_mqa_ops,
-    prepare_c2_rows,
+)
+from sglang.srt.hardware_backend.npu.dsv4.dsv41_dense_mqa import (
+    prepare_dense_rows,
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
@@ -70,7 +72,8 @@ def test_c2_waits_for_verify_page_table_before_scoring(monkeypatch, side_metadat
     assert metadata.c2_topk_indices is topk
 
 
-def test_c2_mqa_bounds_update_per_verify_row_on_graph_replay():
+@pytest.mark.parametrize("ratio", (1, 2))
+def test_dense_mqa_bounds_update_per_verify_row_on_graph_replay(ratio):
     if not is_npu_arch35():
         pytest.skip("requires Ascend 950")
 
@@ -81,7 +84,7 @@ def test_c2_mqa_bounds_update_per_verify_row_on_graph_replay():
     pages = torch.tensor([[2, 1], [7, 5], [4, 0]], dtype=torch.int32, device="npu")
 
     def build():
-        return prepare_c2_rows(lengths, cu_query_lens, pages, 8)
+        return prepare_dense_rows(lengths, cu_query_lens, pages, 8, ratio)
 
     build()
     torch.npu.synchronize()
@@ -90,13 +93,17 @@ def test_c2_mqa_bounds_update_per_verify_row_on_graph_replay():
         bounds, requests, page_table = build()
 
     graph.replay()
-    assert bounds.cpu().flatten().tolist() == [64, 64, 65, 65, 64, 64, 0, 0]
+    assert bounds.cpu().flatten().tolist() == [
+        length // ratio for length in (128, 129, 130, 131, 128, 129, 0, 0)
+    ]
     assert requests.cpu().tolist() == [0, 0, 0, 0, 2, 2, 3, 3]
     assert page_table.cpu().tolist() == [[2, 1]] * 4 + [[4, 0]] * 2 + [[0, 0]] * 2
 
     lengths.copy_(torch.tensor([128, 0, 132], dtype=torch.int32, device="npu"))
     graph.replay()
-    assert bounds.cpu().flatten().tolist() == [62, 63, 63, 64, 65, 66, 0, 0]
+    assert bounds.cpu().flatten().tolist() == [
+        length // ratio for length in (125, 126, 127, 128, 131, 132, 0, 0)
+    ]
 
 
 def test_c2_mqa_rebuilds_plan_after_warmup():

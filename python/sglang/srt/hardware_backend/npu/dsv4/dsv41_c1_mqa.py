@@ -8,6 +8,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.hardware_backend.npu.dsv4.dsv41_dense_mqa import PagedMqaRows
 from sglang.srt.hardware_backend.npu.dsv4.dsv41_paged_mqa_metadata import (
     expand_index_page_row,
     query_owner_and_length,
@@ -31,6 +32,13 @@ def c1_mqa_ops():
         return None
     logger.info("C1 Decode/Verify indexer using DeepGEMM and DeepSelect")
     return fp8_fp4_paged_sparse_mqa_logits, get_paged_sparse_mqa_logits_metadata, topk
+
+
+@triton.jit
+def _selected_token_count(count, last_block, length, BLOCK: tl.constexpr):
+    newest = (count > 0) & (last_block == (length - 1) // BLOCK)
+    missing = (BLOCK - length % BLOCK) % BLOCK
+    return count * BLOCK - tl.where(newest, missing, 0)
 
 
 @triton.jit(
@@ -84,14 +92,41 @@ def _prepare_c1_rows(
     # Only the newest logical block can be incomplete. If selected, it
     # must be the maximum active ID even before sorting.
     last = tl.max(blocks, axis=0)
-    tail = (count > 0) & (last == (length - 1) // BLOCK)
-    missing = (BLOCK - length % BLOCK) % BLOCK
-    compact = count * BLOCK - tl.where(tail, missing, 0)
+    compact = _selected_token_count(count, last, length, BLOCK)
     tl.store(compact_lens + row, tl.where(live, compact, 0))
 
     expand_index_page_row(
         pages, row_pages, row, owner, live, page_cols, page_stride, page_col_stride
     )
+
+
+@triton.jit(
+    do_not_specialize=["block_cols", "row_stride", "col_stride", "count_stride"]
+)
+def _prepare_ordered_c1_blocks(
+    candidates,
+    counts,
+    causal_lens,
+    padded_candidates,
+    compact_lens,
+    block_cols,
+    row_stride,
+    col_stride,
+    count_stride,
+    BLOCK: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, TILE)
+    count = tl.load(counts + row * count_stride)
+    src = candidates + row * row_stride
+    active = (cols < block_cols) & (cols < count)
+    blocks = tl.load(src + cols * col_stride, active, 2147483647)
+    tl.store(padded_candidates + row * block_cols + cols, blocks, cols < block_cols)
+    # DeepSelect already orders the valid prefix by logical block index.
+    last = tl.load(src + (count - 1) * col_stride, count > 0, -1)
+    length = tl.load(causal_lens + row)
+    tl.store(compact_lens + row, _selected_token_count(count, last, length, BLOCK))
 
 
 @triton.jit(do_not_specialize=["block_cols", "k", "row_stride"])
@@ -122,18 +157,50 @@ class _C1PlanState(NamedTuple):
 
 
 def _prepare_plan(
-    make_schedule, final_lens, cu_query_lens, page_table,
-    candidate_indices, candidate_lengths, page_size, block_size,
+    make_schedule,
+    final_lens,
+    cu_query_lens,
+    page_table,
+    candidate_indices,
+    candidate_lengths,
+    page_size,
+    block_size,
+    *,
+    source_rows: PagedMqaRows | None = None,
 ):
     blocks = candidate_indices.squeeze(1)
     rows, block_cols = blocks.shape
     counts = candidate_lengths.reshape(rows, 1)
     padded_blocks = blocks.new_empty((rows, block_cols))
+    compact_lens = final_lens.new_empty(rows, dtype=torch.int32)
+    if source_rows is not None:
+        # The paged source already expanded the same C1 page table. Reuse
+        # that geometry and preserve the sorted prefix emitted by DeepSelect.
+        lengths, owners, row_pages = source_rows
+        causal_lens = lengths.view(-1)
+        _prepare_ordered_c1_blocks[(rows,)](
+            blocks,
+            counts,
+            causal_lens,
+            padded_blocks,
+            compact_lens,
+            block_cols,
+            blocks.stride(0),
+            blocks.stride(1),
+            counts.stride(0),
+            block_size,
+            triton.next_power_of_2(block_cols),
+            num_warps=1,
+        )
+        schedule = make_schedule(
+            causal_lens, row_pages, owners, page_size, padded_blocks, torch.int8, block_size
+        )
+        return _C1Plan(padded_blocks, compact_lens, schedule)
+
     page_cols = page_table.shape[1]
     causal_lens = final_lens.new_empty(rows, dtype=torch.int32)
     owners = final_lens.new_empty(rows, dtype=torch.int32)
     row_pages = page_table.new_empty((rows, page_cols))
-    compact_lens = final_lens.new_empty(rows, dtype=torch.int32)
     _prepare_c1_rows[(rows,)](
         final_lens, cu_query_lens, page_table, blocks, counts, padded_blocks,
         causal_lens, owners, row_pages, compact_lens,
@@ -152,8 +219,19 @@ def _prepare_plan(
 
 
 def c1_decode_topk(
-    metadata, q, scales, weights, packed_cache, page_size, final_lens,
-    candidate_indices, candidate_lengths, block_size, k,
+    metadata,
+    q,
+    scales,
+    weights,
+    packed_cache,
+    page_size,
+    final_lens,
+    candidate_indices,
+    candidate_lengths,
+    block_size,
+    k,
+    *,
+    source_rows: PagedMqaRows | None = None,
 ):
     """Gather candidate KV once and score it with each consumer layer's own Q."""
     score, make_schedule, select = c1_mqa_ops()
@@ -171,9 +249,15 @@ def c1_decode_topk(
         or state.packed_cache is not packed_cache
     ):
         plan = _prepare_plan(
-            make_schedule, final_lens, metadata.actual_seq_lengths_q_pa,
-            metadata.c1_index_page_table, candidate_indices, candidate_lengths,
-            page_size, block_size,
+            make_schedule,
+            final_lens,
+            metadata.actual_seq_lengths_q_pa,
+            metadata.c1_index_page_table,
+            candidate_indices,
+            candidate_lengths,
+            page_size,
+            block_size,
+            source_rows=source_rows,
         )
         metadata.dsv41_c1_mqa_plan = _C1PlanState(
             scope, candidate_indices, packed_cache, plan
