@@ -2184,7 +2184,7 @@ class Envs:
     # Prefill-graph shapes of at least this many tokens run the tail from the tail
     # graphs in a break (measured crossover 1536-2048 tokens on GB300 TP4).
     SGLANG_DSV4_DECODER_TAIL_GRAPH_MIN_PREFILL_TOKENS = EnvInt(2048)
-    SGLANG_OPT_DSV41_CAPTURE_TAIL_ATTENTION = EnvBool(False)
+    SGLANG_OPT_DSV41_CAPTURE_TAIL_ATTENTION = EnvBool(True)
     # Opt-in NPU port of the tail graphs: the CUDA path above is always on, while
     # the NPU capture is still validated operator by operator, so it stays off
     # unless asked for.  A failed capture disables it and falls back to eager.
@@ -2376,6 +2376,10 @@ class Envs:
     # Skip it and keep the page tables the tail attention and indexers read.
     # On by default: 950 prefill is neutral within noise and curl outputs match.
     SGLANG_NPU_DSV41_TAIL_SKIP_COMPRESS_ROWS = EnvBool(True)
+    # Reuse full/tail page tables and fuse window metadata preparation.
+    SGLANG_OPT_DSV41_PRE_LAYER0 = EnvBool(True)
+    SGLANG_OPT_DSV41_PRE_LAYER0_SHARE_METADATA = EnvBool(True)
+    SGLANG_OPT_DSV41_FUSED_WINDOW_LENGTHS = EnvBool(True)
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16
     # dequant of the chunk's SWA and compressed history, instead of the decode kernel.
     SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL = EnvBool(False)
