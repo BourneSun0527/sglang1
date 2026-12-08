@@ -1862,7 +1862,7 @@ class LowRatioCompressAscendBackendMixin:
         if self.use_dsv41_flashmla:
             # FlashMLA consumes physical pool slots: rewrite in place right
             # where QLI produced them, inheriting the capture topology.
-            self._dsv41_physicalize_cmp_indices(topk, ratio, forward_batch)
+            self._dsv41_physicalize_cmp_indices(topk, ratio, forward_batch, layer.layer_id)
         graph_state = getattr(fm, "dsv4_prefill_graph_state", None)
         if graph_state is not None:
             # One output per layer; the shared attribute only remembers the
@@ -1874,7 +1874,7 @@ class LowRatioCompressAscendBackendMixin:
         # which V4.1 has none of, and compress_layer_id collides across ratios.
 
     def _dsv41_physicalize_cmp_indices(
-        self, topk: torch.Tensor, ratio: int, forward_batch: ForwardBatch
+        self, topk: torch.Tensor, ratio: int, forward_batch: ForwardBatch, layer_id: int
     ) -> None:
         """Rewrite QLI's compressed logical indices into physical pool slots.
 
@@ -1934,6 +1934,13 @@ class LowRatioCompressAscendBackendMixin:
             tables = page_table.index_select(0, req_rows).contiguous()
             idx = topk.view(t, 1, width)
         convert_kv_index(idx, int(self.page_size) // ratio, lengths, tables)
+        # Guard: a -1 logical entry that still passes the length test
+        # makes the Triton kernel read block_tables[bid, -1] out of bounds,
+        # yielding a garbage physical slot and a wild attention address.
+        # Clamp the result into the layer's compressed pool.
+        cmp_buf = self.token_to_kv_pool.get_compress_buffer(layer_id, False)
+        cap = int(cmp_buf.shape[0]) * int(cmp_buf.shape[1])
+        topk.clamp_(-1, cap - 1)
 
     def _dsv41_index_k_store(self, layer, latent) -> None:
         """Project, norm, RoPE and quantize the index K into the split index
@@ -2762,6 +2769,13 @@ class LowRatioCompressAscendBackendMixin:
             full_locs.new_full((), -1),
         )
         slots = torch.where(valid, slots, slots.new_full((), -1))
+        # Guard: clamp to the layer's SWA pool rows so a garbage slot
+        # from a stale mapping/req_to_token read cannot fault the attention.
+        swa_pool = getattr(self.token_to_kv_pool, "swa_kv_pool", None)
+        if swa_pool is not None and getattr(swa_pool, "kv_buffer", None):
+            swa_buf = swa_pool.kv_buffer[0]
+            swa_cap = int(swa_buf.shape[0]) * int(swa_buf.shape[1])
+            slots.clamp_(-1, swa_cap - 1)
         indices.copy_(slots.to(torch.int32).unsqueeze(1))
         lengths.copy_(valid_len.to(torch.int32).unsqueeze(1))
         if not getattr(self, "_dsv41_paged_window_logged", False):
@@ -6073,10 +6087,17 @@ class DeepseekV4AscendAttnBackend(
             max_seq_pages = (max_len + self.page_size - 1) // self.page_size
             if 0 < max_seq_pages < swa_src.shape[1]:
                 swa_src = swa_src[:, :max_seq_pages]
-        elif ctx.bs > 0 and max_seq_len_host:
+        elif (
+            ctx.bs > 0
+            and max_seq_len_host
+            and not (is_npu_arch35() and getattr(self, "_dsv4_is_v41_model", False))
+        ):
             # No CPU mirror width (mirrorless replay, or a mirror-less
             # generation): bound by the scheduler's hint, else the full
-            # captured width.
+            # captured width. A5 DSV4.1 (target and its ratio-less draft)
+            # stages this table from device seq lens in
+            # _stage_dsv4_graph_block_tables, so the host hint (which can lag
+            # the device length) must not cut columns the sparse indices reach.
             max_seq_pages = min(
                 (max_seq_len_host + 2 * self.page_size - 1) // self.page_size,
                 swa_src.shape[1],
@@ -6226,7 +6247,12 @@ class DeepseekV4AscendAttnBackend(
                 spec_info is not None
                 and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
             )
-            if forward_mode.is_target_verify() and not is_dflash_verify:
+            # The DSpark draft block forward is DFLASH_VERIFY but still writes
+            # ``block_size`` positions past the committed prefix, so its SWA
+            # page table must cover them too.
+            if forward_mode.is_target_verify() and (
+                not is_dflash_verify or self._is_dspark_draft_worker
+            ):
                 max_len = max_len + self.speculative_num_draft_tokens
             elif forward_mode.is_decode_or_idle() and spec_info is not None:
                 max_len = max_len + self.speculative_step_id + 1
@@ -7066,6 +7092,7 @@ class DeepseekV4AscendAttnBackend(
         if (
             not self._dsv4_is_v41_model
             or not is_npu_arch35()
+            or self.use_dsv41_flashmla
             or self._is_dspark_algorithm
             or self.request_window is not None
             or self.token_to_kv_pool.layer_transfer_counter is not None
