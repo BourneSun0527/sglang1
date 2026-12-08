@@ -1337,6 +1337,8 @@ class Envs:
     # checkpoint FP8 wo_a instead of dequantizing it to BF16, so this changes the
     # draft's numerics and needs accuracy validation before it is turned on.
     SGLANG_NPU_DSPARK_FUSED_V41F = EnvBool(False)
+    SGLANG_NPU_DSV41_SPLIT_DSA_PROJECTION = EnvBool(False)
+    SGLANG_NPU_DSV41_DECODE_FUSED_SINKHORN = EnvBool(False)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     # Largest prefill chunk whose Engram gate may use the fused tile kernel; the
     # kernel was validated on decode/verify shapes and tiles rows, so a prefill
@@ -2308,10 +2310,18 @@ class Envs:
     # Prefill index top-k by the sampled-threshold indexers of kernels/ops/attention/dsa/litetopk_prefill
     # (after LiteTopK, https://arxiv.org/abs/2607.11976) instead of dense logits + top-k, on SM100.
     SGLANG_OPT_USE_PREFILL_LITE_TOPK = EnvBool(False)
+    # Fuse the epilogue of preprojected Index Q for Decode and Target Verify.
+    SGLANG_NPU_DSV41_FUSED_DECODE_INDEX_Q = EnvBool(False)
     SGLANG_OPT_DSV41_TRITON_PREFILL_SELECTION = EnvBool(False)
     # Raise the per-rank prefill Indexer score tile limit to 2 GiB.
     SGLANG_OPT_DSV41_LARGE_PREFILL_SCORE_BUDGET = EnvBool(False)
     SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE = EnvBool(False)
+    # Keep native QLI block selection and share a paged sparse C1 KV plan.
+    SGLANG_NPU_DSV41_C1_DEEPGEMM_INDEXER = EnvBool(False)
+    # Also generate C1 source-layer candidates from the packed Index-K pages.
+    SGLANG_NPU_DSV41_C1_PAGED_CANDIDATES = EnvBool(False)
+    # Score C2 Decode/Verify with the DeepGEMM paged indexer on Ascend 950.
+    SGLANG_NPU_DSV41_C2_DEEPGEMM_INDEXER = EnvBool(False)
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
     # DeepSeek-V4.1 NPU: run the legacy A5 MQSMLA attention instead of the
@@ -2324,6 +2334,9 @@ class Envs:
     # decode/verify step; the fused kernel collapses them into two launches.
     # Falls back to the PyTorch path once if the kernel cannot run on this NPU.
     SGLANG_NPU_DSV41_FUSED_WINDOW_LAYOUT = EnvBool(True)
+    # Read/write packed SWA rows in the request ring on eligible FlashMLA
+    # Decode/Target Verify graph buckets. Read at backend initialization.
+    SGLANG_NPU_DSV41_DIRECT_SWA_RING = EnvBool(False)
     # DeepSeek-V4.1 NPU FlashMLA: fill the per-row window indices/lengths and
     # compressed top-k lengths with one Triton kernel each instead of the
     # maximum/arange/full/lt/where/copy chain rebuilt every decode/verify step.

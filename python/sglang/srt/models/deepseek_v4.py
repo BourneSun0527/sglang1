@@ -1505,6 +1505,30 @@ class MqaAttentionBase(nn.Module):
                 yield
 
 
+class _V41fQKVIndexCache:
+    """Int32 inputs shared by V4.1 QKV and FlashMLA within one forward."""
+
+    __slots__ = ("positions", "positions_i32", "slots", "slots_i32")
+
+    def __init__(self) -> None:
+        self.positions: Optional[torch.Tensor] = None
+        self.slots: Optional[torch.Tensor] = None
+        self.positions_i32: torch.Tensor
+        self.slots_i32: torch.Tensor
+
+    def prepare(
+        self, positions: torch.Tensor, slots: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # A metadata change can replace one input without replacing the other.
+        if self.positions is not positions:
+            self.positions_i32 = positions.to(torch.int32)
+            self.positions = positions
+        if self.slots is not slots:
+            self.slots_i32 = slots.to(torch.int32)
+            self.slots = slots
+        return self.positions_i32, self.slots_i32
+
+
 class MQALayer(MqaAttentionBase):
     is_dsv41: bool = False
 
@@ -1889,7 +1913,10 @@ class MQALayer(MqaAttentionBase):
         self._v41f_index_q_dim = 0
         if not _is_npu or not self.is_dsv41:
             return
-        if not envs.SGLANG_NPU_V41F_QKV_LORA.get():
+        self._use_split_dsa = (
+            self.indexer is not None and envs.SGLANG_NPU_DSV41_SPLIT_DSA_PROJECTION.get()
+        )
+        if not self._use_split_dsa and not envs.SGLANG_NPU_V41F_QKV_LORA.get():
             return
         from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
             use_dsv41_mqsmla_kv_layout,
@@ -1908,7 +1935,7 @@ class MQALayer(MqaAttentionBase):
         except Exception:
             return
         exp = getattr(deep_gemm, "experimental", None)
-        if exp is None or not hasattr(exp, "v41f_qkv_lora"):
+        if not self._use_split_dsa and (exp is None or not hasattr(exp, "v41f_qkv_lora")):
             return
         if deep_gemm.get_num_sms() != 32:
             return
@@ -1991,6 +2018,12 @@ class MQALayer(MqaAttentionBase):
         self._v41f_cos_sin = precompute_cos_sin_table(**self.rope_kwargs).to(
             qkv_w.device
         )
+        if self._use_split_dsa:
+            # DeepGEMM consumes the BF16 head projection directly. Folding the
+            # power-of-two attention scale avoids a scalar multiply per replay.
+            self._dsa_head_weight = (
+                self.indexer.weights_proj.weight.detach() * self.indexer.head_weight_scale
+            ).contiguous()
         self.use_v41f_qkv_lora = True
         # A5 FlashMLA decode can take the raw q_b and fuse Q-RoPE + attention +
         # O-RoPE + the output FP8 cast. It only pays off when the fused WV+O
@@ -2009,7 +2042,8 @@ class MQALayer(MqaAttentionBase):
         self.attn_mqa._v41f_enable_q_norm = self.q_head_norm
         self.attn_mqa._v41f_rms_norm_eps = self.q_norm.variance_epsilon
         logger.info(
-            "v41f_qkv_lora enabled: layer=%s fused_qkv=%s index_q_dim=%s fused_flashmla=%s",
+            "%s enabled: layer=%s fused_qkv=%s index_q_dim=%s fused_flashmla=%s",
+            "split_dsa_projection" if self._use_split_dsa else "v41f_qkv_lora",
             self.layer_id,
             self.fuse_wqa_wkv,
             index_q_dim,
@@ -2049,42 +2083,66 @@ class MQALayer(MqaAttentionBase):
             x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
             # The kernel wants the activation SF MN-major (stride(0) == 1).
             x_sf = x_sf.permute(1, 0).contiguous().permute(1, 0)
-        q_dim = self.n_local_heads * self.head_dim
-        qb_out_dim = q_dim + self._v41f_index_q_dim
-        q = torch.empty(
-            (x.shape[0], qb_out_dim), dtype=torch.bfloat16, device=x.device
-        )
         pool = get_token_to_kv_pool()
         cache = pool.get_swa_buffer(self.layer_id).view(torch.uint8)
-        slots = attn_backend.get_swa_out_cache_loc(forward_batch).to(torch.int32)
-        deep_gemm.experimental.v41f_qkv_lora(
-            (x_fp8, x_sf),
-            self._v41f_qkv_w,
-            self._v41f_qb_w,
-            self.q_norm.weight,
-            self.kv_norm.weight,
-            positions.to(torch.int32),
-            self._v41f_cos_sin,
-            slots,
-            q,
-            cache,
-            self.q_norm.variance_epsilon,
-        )
-        index_q_b = None
-        if self._v41f_index_q_dim:
-            q_b, index_q_b = q.split(
-                [q_dim, self._v41f_index_q_dim], dim=-1
-            )
-            q = q_b.contiguous().view(-1, self.n_local_heads, self.head_dim)
+        slots = attn_backend.get_swa_out_cache_loc(forward_batch)
+        indices = getattr(forward_batch, "_v41f_qkv_index_cache", None)
+        if indices is None:
+            positions_i32, slots_i32 = positions.to(torch.int32), slots.to(torch.int32)
         else:
-            q = q.view(-1, self.n_local_heads, self.head_dim)
+            positions_i32, slots_i32 = indices.prepare(positions, slots)
+        fused_flashmla = getattr(self.attn_mqa, "_v41f_fused_flashmla_call", False)
+        if fused_flashmla:
+            self.attn_mqa._v41f_positions = positions_i32
+        if self._use_split_dsa:
+            from sglang.srt.hardware_backend.npu.dsv4.dsv41_dsa_projection import split_dsa_projection
+
+            q, index_q_b = split_dsa_projection(
+                self, x, (x_fp8, x_sf), positions_i32, slots_i32, cache
+            )
+        else:
+            q_dim = self.n_local_heads * self.head_dim
+            qb_out_dim = q_dim + self._v41f_index_q_dim
+            q = torch.empty(
+                (x.shape[0], qb_out_dim), dtype=torch.bfloat16, device=x.device
+            )
+            deep_gemm.experimental.v41f_qkv_lora(
+                (x_fp8, x_sf),
+                self._v41f_qkv_w,
+                self._v41f_qb_w,
+                self.q_norm.weight,
+                self.kv_norm.weight,
+                positions_i32,
+                self._v41f_cos_sin,
+                slots_i32,
+                q,
+                cache,
+                self.q_norm.variance_epsilon,
+            )
+            index_q_b = None
+            if self._v41f_index_q_dim:
+                if envs.SGLANG_NPU_DSV41_FUSED_DECODE_INDEX_Q.get() and (
+                    forward_batch.forward_mode.is_decode()
+                    or forward_batch.forward_mode.is_target_verify()
+                ):
+                    # Keep the preprojected Index Q strided for the fused epilogue.
+                    rows, stride, offset = q.shape[0], q.stride(), q.storage_offset()
+                    q_b = q.as_strided((rows, q_dim), stride, offset)
+                    index_q_b = q.as_strided(
+                        (rows, self._v41f_index_q_dim), stride, offset + q_dim
+                    )
+                else:
+                    q_b, index_q_b = q.split([q_dim, self._v41f_index_q_dim], dim=-1)
+                q = q_b.contiguous().view(-1, self.n_local_heads, self.head_dim)
+            else:
+                q = q.view(-1, self.n_local_heads, self.head_dim)
         # The kernel stops at the raw q_b GEMM output. V4.1 has no per-head
         # RMSNorm (q_head_norm False). The q RoPE stays here unless the fused
-        # FlashMLA decode applies it internally; index_q_b always stays raw
-        # because the indexer ropes and quantizes it itself.
+        # FlashMLA decode applies it internally; the indexer accepts either the raw projection
+        # or the already packed index Q produced by the split DSA path.
         if self.q_head_norm:
             q = torch_npu.npu_rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
-        if not getattr(self.attn_mqa, "_v41f_fused_flashmla_call", False):
+        if not fused_flashmla:
             cos4_q, sin4_q = self._get_npu_rope_position_cache(
                 forward_batch, positions, q.dtype, inverse=False
             )
@@ -5484,12 +5542,21 @@ class DeepseekV4Model(nn.Module):
             )
         from sglang.srt.layers.moe.mega_gate import mega_gate_forward_scope
 
+        reuse_qkv_indices = _is_npu and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+        )
+        if reuse_qkv_indices:
+            # A new forward captures conversions from live graph input buffers.
+            forward_batch._v41f_qkv_index_cache = _V41fQKVIndexCache()
         try:
             with mega_gate_forward_scope(forward_batch):
                 return self._forward_impl(
                     input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
                 )
         finally:
+            if reuse_qkv_indices:
+                del forward_batch._v41f_qkv_index_cache
             residual_batch.clear(forward_batch)
 
     @torch.no_grad()
