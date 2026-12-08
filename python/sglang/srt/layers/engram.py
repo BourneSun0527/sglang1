@@ -311,6 +311,23 @@ class EngramHasher(nn.Module):
         self.register_buffer("multipliers", multipliers, persistent=False)
         self.register_buffer("primes", torch.tensor(layout.primes), persistent=False)
         self.register_buffer("offsets", torch.tensor(offsets), persistent=False)
+        if (
+            is_npu()
+            and layout.max_ngram_size == 4
+            and max(layout.num_embeddings) <= torch.iinfo(torch.int32).max
+            and vocab_size <= torch.iinfo(torch.int32).max
+        ):
+            # int32 copies for the vendor tile hash kernel (see hash_windows);
+            # every id, prime and offset it touches fits int32 by construction.
+            self.register_buffer(
+                "_tile_token_map", self.token_map.to(torch.int32), persistent=False
+            )
+            self.register_buffer(
+                "_tile_primes", self.primes.to(torch.int32), persistent=False
+            )
+            self.register_buffer(
+                "_tile_offsets", self.offsets.to(torch.int32), persistent=False
+            )
         self.image_token_id: Optional[int] = None
         self.history: Optional[torch.Tensor] = None
         self.pad_row = 0
@@ -592,6 +609,33 @@ class EngramHasher(nn.Module):
                 step *= 2
             blocked = flags
         params = (self.token_map, self.multipliers, self.primes, self.offsets)
+        tile_primes = getattr(self, "_tile_primes", None)
+        if (
+            tile_primes is not None
+            and tokens.device.type == "npu"
+            and tokens.device == self.token_map.device
+            and tokens.numel()
+            and envs.SGLANG_NPU_ENGRAM_HASH_TILELANG.get()
+        ):
+            # Vendor tile kernel: the whole xor/fold/mod fan-out in one launch
+            # (bit-identical math to compute_engram_hash_ids; see the plan).
+            # It takes the compressed ids int32 and returns [L, T, cols].
+            from sglang.srt.hardware_backend.npu.dsv41_tile_kernels import (
+                get_tile_kernels_op,
+            )
+
+            op = get_tile_kernels_op(tokens.device, "engram", "engram_hash")
+            if op is not None:
+                ids = torch.where(blocked, self.pad_id, self._tile_token_map[tokens])
+                hashes = op(
+                    ids.contiguous(),
+                    self.multipliers,
+                    tile_primes,
+                    self._tile_offsets,
+                )
+                return hashes.transpose(0, 1).to(
+                    dtype=torch.int64, memory_format=torch.contiguous_format
+                ), tokens
         if tokens.device != self.token_map.device:
             if self._cpu_hash_params is None:
                 self._cpu_hash_params = tuple(t.cpu() for t in params)
