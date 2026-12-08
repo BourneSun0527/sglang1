@@ -508,9 +508,13 @@ class NpuEngramOffloadBackend:
                 stream.wait_event(event)
                 # The tensor was allocated on the prefetch stream; tell the
                 # allocator the consumer's stream so its block is not reused
-                # under the kernels still reading it.
+                # under the kernels still reading it. During graph capture the
+                # tensor comes from the capture pool, which tracks cross-stream
+                # use itself.
                 record = getattr(out, "record_stream", None)
-                if record is not None:
+                if record is not None and not is_device_stream_capturing(
+                    indices.device
+                ):
                     record(stream)
                 return out
         return self._gather_now(indices)
@@ -520,9 +524,12 @@ class NpuEngramOffloadBackend:
 
         ``entry_gather`` reads host DRAM through the MemFabric pool and only
         needs the hash ids, which the model has before layer 0. Running it on a
-        dedicated stream lets one Engram layer's lookup (~6 ms) hide under the
-        dense layers in front of it. Returns False when the normal inline path
-        must run instead (empty batch, capture, frozen-buffer overflow).
+        dedicated stream lets one Engram layer's lookup hide under the dense
+        layers in front of it. During graph capture the launch is captured into
+        the decode graph (fork at the hash ids, join at the layer's gather), so
+        the replay keeps the lookup off the main stream. Returns False when the
+        normal inline path must run instead (empty batch, frozen-buffer
+        overflow, mapped-base tables).
         """
         assert self._finalized, "engram offload rows are not flushed yet"
         self._pending = None
@@ -533,8 +540,12 @@ class NpuEngramOffloadBackend:
         buffers = self._buffers
         if buffers is None or indices.numel() > buffers.capacity:
             return False
-        if is_device_stream_capturing(indices.device):
-            return False
+        # During graph capture this launch is captured like any other: the
+        # wait_stream below becomes the graph fork, the layer's gather() the
+        # join, so the decode replay runs the lookup on the side stream with no
+        # host involvement. The capacity guard above covers capture (buffers are
+        # frozen before capture; growth during capture raises in
+        # _ensure_buffers, which falls back to the inline gather).
         stream = self._manager.prefetch_stream()
         current = torch.npu.current_stream()
         if current is stream:
