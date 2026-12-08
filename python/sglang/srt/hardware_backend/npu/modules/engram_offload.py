@@ -17,6 +17,7 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 from sglang.srt.layers.engram import EngramLayout, _e8m0_to_float
 from sglang.srt.runtime_context import (
@@ -118,6 +119,29 @@ class EngramOffloadManager:
             owner * self.rows_per_slot
             + table.block_offset // table.entry_bytes
             + ids % table.rows
+        )
+
+    def encode_ids_fused(
+        self, ids: torch.Tensor, out: torch.Tensor, count_ptr: torch.Tensor, table
+    ) -> None:
+        """encode_ids + the ids copy_ + the count fill_ in one triton launch.
+
+        The entry_gather contract is unchanged: ``out`` receives the encoded
+        rows of the (possibly strided) layer id slice and ``count_ptr`` the row
+        count."""
+        from sglang.kernels.ops.embeddings.engram_offload_lookup import (
+            engram_offload_encode,
+        )
+
+        self.prepare_owners(ids.device)
+        engram_offload_encode(
+            ids,
+            self._owners,
+            out,
+            count_ptr,
+            table_rows=table.rows,
+            rows_per_slot=self.rows_per_slot,
+            block_off=table.block_offset // table.entry_bytes,
         )
 
     def finish_load(self, layer_index: int) -> None:
@@ -586,10 +610,21 @@ class NpuEngramOffloadBackend:
                 device=indices.device,
             )
         buffers = self._ensure_buffers(count, indices.device)
-        # Layer IDs are a strided [T, L, H] slice; preserve [T, H] for copy_.
-        encoded = self._manager.encode_ids(indices, self._table)
-        buffers.ids[:count].view(indices.shape).copy_(encoded)
-        buffers.count.fill_(count)
+        fused = (
+            envs.SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_LOOKUP.get()
+            and self._code_dtype == torch.float8_e4m3fn
+            and self._table.entry_bytes == self._dim
+        )
+        if fused:
+            # encode + ids copy + count fill in one launch (A5 e4m3 codes only).
+            self._manager.encode_ids_fused(
+                indices, buffers.ids, buffers.count, self._table
+            )
+        else:
+            # Layer IDs are a strided [T, L, H] slice; preserve [T, H] for copy_.
+            encoded = self._manager.encode_ids(indices, self._table)
+            buffers.ids[:count].view(indices.shape).copy_(encoded)
+            buffers.count.fill_(count)
         ret = self._manager.entry_gather(
             buffers.staging,
             buffers.ids,
@@ -598,6 +633,26 @@ class NpuEngramOffloadBackend:
         )
         if ret != 0:
             raise RuntimeError(f"[engram_offload] entry_gather failed with code {ret}")
+        if fused:
+            out = torch.empty(
+                num_tokens,
+                num_cols,
+                self._dim,
+                dtype=torch.bfloat16,
+                device=indices.device,
+            )
+            from sglang.kernels.ops.embeddings.engram_offload_lookup import (
+                engram_offload_dequant,
+            )
+
+            engram_offload_dequant(
+                buffers.staging,
+                self._scale.view(torch.uint8),
+                indices,
+                out,
+                num_embed=self._scale.shape[0],
+            )
+            return out
         staged = buffers.staging[: count * self._table.entry_bytes]
         # A5 has no E8M0 cast; use the device-table path's byte decoder.
         rows = (

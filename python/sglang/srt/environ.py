@@ -2269,6 +2269,10 @@ class Envs:
     # layer 0. Off by default: pre-staging every Engram layer holds extra HBM
     # across the front layers and contends with compute for AIV cores.
     SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH = EnvBool(False)
+    # Fused triton encode + staged-row dequant around the vendor entry_gather
+    # (A5 e4m3 codes; see engram_offload_lookup.py). Set false to restore the
+    # eager encode_ids/dequant torch chain.
+    SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_LOOKUP = EnvBool(True)
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_PRE = EnvBool(True)
