@@ -67,9 +67,8 @@ class AscendOpsConfig:
 
     @cached_property
     def uses_deepgemm_shared_expert(self) -> bool:
-        # With decode=low_latency, only Prefill uses DeepGEMM. When Decode
-        # also uses MegaMoE, shared fusion is opt-in for the target model.
-        # Weight packing and EP registration must agree on this choice.
+        # Fixed DeepGEMM Prefill workers fuse the shared expert by default.
+        # When Decode uses MegaMoE, both target and draft use the opt-in.
         return self.fused_op_provider == "deepgemm" and (
             self.decode == "low_latency"
             or envs.SGLANG_OPT_DEEPGEMM_DECODE_SHARED_EXPERT.get()
@@ -306,9 +305,11 @@ def resolve_ascend_ops_speculative_draft(view: Any) -> dict:
     ):
         _validate_dspark_mega_moe_geometry(view, target, draft)
     logger.info(
-        "Effective AscendOps MoE modes: target=%s, draft=%s, target_shared_expert=%s",
+        "Effective AscendOps MoE modes: target=%s, draft=%s, "
+        "target_shared_expert=%s, draft_shared_expert=%s",
         target,
         draft if has_draft else None,
         target.uses_deepgemm_shared_expert,
+        deepgemm_draft and draft.uses_deepgemm_shared_expert,
     )
     return {"speculative_moe_a2a_backend": "ascend_ops"}
