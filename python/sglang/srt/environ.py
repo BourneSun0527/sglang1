@@ -1340,6 +1340,8 @@ class Envs:
     SGLANG_NPU_DSV41_SPLIT_DSA_PROJECTION = EnvBool(False)
     SGLANG_NPU_DSV41_DECODE_FUSED_SINKHORN = EnvBool(False)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
+    # Overlap A5 V4.1 DSpark verify metadata with the model prelude in the graph.
+    SGLANG_NPU_DSV41_VERIFY_METADATA_MULTI_STREAM = EnvBool(False)
     # Largest prefill chunk whose Engram gate may use the fused tile kernel; the
     # kernel was validated on decode/verify shapes and tiles rows, so a prefill
     # chunk up to this many tokens runs it too. Larger chunks keep the unfused
@@ -2351,6 +2353,8 @@ class Envs:
     SGLANG_NPU_DSV41_FUSED_COMMIT_KV_QUANT = EnvBool(True)
     # Build physical SWA slots directly in the A5 528B DSpark draft graph.
     SGLANG_NPU_DSV41_DRAFT_DIRECT_SWA_SLOTS = EnvBool(False)
+    # Share RoPE gathers across the three 528B draft context-KV writers.
+    SGLANG_NPU_DSV41_DRAFT_SHARE_COMMIT_ROPE = EnvBool(False)
     SGLANG_NPU_DSPARK_SWA_528B = EnvBool(False)
     # DeepSeek-V4.1 bounded-replay tail: the tail runs no compressor (the source
     # layer's compressed KV / index K is written before the tail starts), so the

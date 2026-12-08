@@ -1500,6 +1500,8 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         if rows == 0:
             return decide(True, "empty batch")
         if pool.layout is NPUDSV4KVLayout.V41_SWA_FP8:
+            if not envs.SGLANG_NPU_DSV41_DRAFT_SHARE_COMMIT_ROPE.get():
+                return decide(False, "528B shared commit RoPE disabled")
             stages = zip(layer_ids, kvs, kv_weights, eps_list, freqs_cis_list)
             self._store_528b_draft_commit(pool, stages, swa_loc, positions)
             return decide(True, "3-stage 528B ring with shared RoPE gathers")

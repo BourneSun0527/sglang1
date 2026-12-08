@@ -115,3 +115,73 @@ def test_direct_draft_ring_matches_paged_slots_on_replay():
         graph.replay()
         torch.testing.assert_close(slots.cpu(), ref_slots.cpu(), rtol=0, atol=0)
         torch.testing.assert_close(lengths.cpu(), ref_lengths.cpu(), rtol=0, atol=0)
+
+
+def test_528b_commit_matches_per_layer_writer_on_replay(monkeypatch):
+    """The complete packed ring, including the sink, must match the old writer."""
+    if not is_ascend_950():
+        pytest.skip("requires Ascend 950")
+
+    from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
+    from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
+        DSV4NPUTokenToKVPool,
+        DSV41NPUSingleKVPool,
+    )
+
+    def draft_pool():
+        # Only the three SWA layers participate in context commit.
+        pool = object.__new__(DSV4NPUTokenToKVPool)
+        pool.request_window = None
+        pool.swa_req_ring_size = 128
+        pool._stage_start = 0
+        pool._npu_window_generation = "v41"
+        pool.qk_nope_head_dim, pool.qk_rope_head_dim = 448, 64
+        ring = object.__new__(DSV41NPUSingleKVPool)
+        ring.layout, ring.size = NPUDSV4KVLayout.V41_SWA_FP8, 256
+        ring.kv_buffer = [
+            torch.full((257, 528), 71, dtype=torch.uint8, device="npu")
+            for _ in range(3)
+        ]
+        pool.swa_kv_pool = ring
+        return pool
+
+    ref, opt = draft_pool(), draft_pool()
+    slots = torch.tensor([0, 127, 128, -1], device="npu", dtype=torch.int32)
+    pos = torch.arange(4, device="npu", dtype=torch.int64)
+    keys = [torch.randn(4, 512, device="npu", dtype=torch.bfloat16) for _ in range(3)]
+    weights = [torch.randn(512, device="npu", dtype=torch.bfloat16) for _ in keys]
+    freqs = torch.polar(torch.ones(64, 32), torch.randn(64, 32)).to("npu")
+    tables = [freqs, freqs, freqs.clone()]
+    arguments = {
+        "layer_ids": [0, 1, 2],
+        "swa_loc": slots,
+        "kvs": keys,
+        "kv_weights": weights,
+        "eps_list": [1e-5] * 3,
+        "freqs_cis_list": tables,
+        "positions": pos,
+    }
+    monkeypatch.setenv("SGLANG_NPU_DSV41_FUSED_COMMIT_KV", "1")
+    monkeypatch.delenv("SGLANG_NPU_DSV41_DRAFT_SHARE_COMMIT_ROPE", raising=False)
+    assert not opt.set_swa_key_buffer_radix_fused_norm_rope_stacked(**arguments)
+    monkeypatch.setenv("SGLANG_NPU_DSV41_DRAFT_SHARE_COMMIT_ROPE", "1")
+
+    def write_both():
+        for i in range(3):
+            ref.set_swa_key_buffer_radix_fused_norm_rope(
+                i, slots, keys[i], weights[i], 1e-5, tables[i], pos
+            )
+        assert opt.set_swa_key_buffer_radix_fused_norm_rope_stacked(**arguments)
+
+    write_both()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        write_both()
+    for new_slots in ([0, -1, 127, 255], [-1, -1, 128, 0]):
+        slots.copy_(torch.tensor(new_slots, dtype=slots.dtype))
+        pos.add_(7)
+        for key in keys:
+            key.normal_()
+        graph.replay()
+        for a, b in zip(ref.swa_kv_pool.kv_buffer, opt.swa_kv_pool.kv_buffer):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
