@@ -17,6 +17,7 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 from sglang.srt.layers.engram import EngramLayout, _e8m0_to_float
 from sglang.srt.runtime_context import (
@@ -118,6 +119,29 @@ class EngramOffloadManager:
             owner * self.rows_per_slot
             + table.block_offset // table.entry_bytes
             + ids % table.rows
+        )
+
+    def encode_ids_fused(
+        self, ids: torch.Tensor, out: torch.Tensor, count_ptr: torch.Tensor, table
+    ) -> None:
+        """encode_ids + the ids copy_ + the count fill_ in one triton launch.
+
+        The entry_gather contract is unchanged: ``out`` receives the encoded
+        rows of the (possibly strided) layer id slice and ``count_ptr`` the row
+        count."""
+        from sglang.kernels.ops.embeddings.engram_offload_lookup import (
+            engram_offload_encode,
+        )
+
+        self.prepare_owners(ids.device)
+        engram_offload_encode(
+            ids,
+            self._owners,
+            out,
+            count_ptr,
+            table_rows=table.rows,
+            rows_per_slot=self.rows_per_slot,
+            block_off=table.block_offset // table.entry_bytes,
         )
 
     def finish_load(self, layer_index: int) -> None:
@@ -508,9 +532,13 @@ class NpuEngramOffloadBackend:
                 stream.wait_event(event)
                 # The tensor was allocated on the prefetch stream; tell the
                 # allocator the consumer's stream so its block is not reused
-                # under the kernels still reading it.
+                # under the kernels still reading it. During graph capture the
+                # tensor comes from the capture pool, which tracks cross-stream
+                # use itself.
                 record = getattr(out, "record_stream", None)
-                if record is not None:
+                if record is not None and not is_device_stream_capturing(
+                    indices.device
+                ):
                     record(stream)
                 return out
         return self._gather_now(indices)
@@ -520,9 +548,12 @@ class NpuEngramOffloadBackend:
 
         ``entry_gather`` reads host DRAM through the MemFabric pool and only
         needs the hash ids, which the model has before layer 0. Running it on a
-        dedicated stream lets one Engram layer's lookup (~6 ms) hide under the
-        dense layers in front of it. Returns False when the normal inline path
-        must run instead (empty batch, capture, frozen-buffer overflow).
+        dedicated stream lets one Engram layer's lookup hide under the dense
+        layers in front of it. During graph capture the launch is captured into
+        the decode graph (fork at the hash ids, join at the layer's gather), so
+        the replay keeps the lookup off the main stream. Returns False when the
+        normal inline path must run instead (empty batch, frozen-buffer
+        overflow, mapped-base tables).
         """
         assert self._finalized, "engram offload rows are not flushed yet"
         self._pending = None
@@ -533,8 +564,12 @@ class NpuEngramOffloadBackend:
         buffers = self._buffers
         if buffers is None or indices.numel() > buffers.capacity:
             return False
-        if is_device_stream_capturing(indices.device):
-            return False
+        # During graph capture this launch is captured like any other: the
+        # wait_stream below becomes the graph fork, the layer's gather() the
+        # join, so the decode replay runs the lookup on the side stream with no
+        # host involvement. The capacity guard above covers capture (buffers are
+        # frozen before capture; growth during capture raises in
+        # _ensure_buffers, which falls back to the inline gather).
         stream = self._manager.prefetch_stream()
         current = torch.npu.current_stream()
         if current is stream:
@@ -575,10 +610,21 @@ class NpuEngramOffloadBackend:
                 device=indices.device,
             )
         buffers = self._ensure_buffers(count, indices.device)
-        # Layer IDs are a strided [T, L, H] slice; preserve [T, H] for copy_.
-        encoded = self._manager.encode_ids(indices, self._table)
-        buffers.ids[:count].view(indices.shape).copy_(encoded)
-        buffers.count.fill_(count)
+        fused = (
+            envs.SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_LOOKUP.get()
+            and self._code_dtype == torch.float8_e4m3fn
+            and self._table.entry_bytes == self._dim
+        )
+        if fused:
+            # encode + ids copy + count fill in one launch (A5 e4m3 codes only).
+            self._manager.encode_ids_fused(
+                indices, buffers.ids, buffers.count, self._table
+            )
+        else:
+            # Layer IDs are a strided [T, L, H] slice; preserve [T, H] for copy_.
+            encoded = self._manager.encode_ids(indices, self._table)
+            buffers.ids[:count].view(indices.shape).copy_(encoded)
+            buffers.count.fill_(count)
         ret = self._manager.entry_gather(
             buffers.staging,
             buffers.ids,
@@ -587,6 +633,26 @@ class NpuEngramOffloadBackend:
         )
         if ret != 0:
             raise RuntimeError(f"[engram_offload] entry_gather failed with code {ret}")
+        if fused:
+            out = torch.empty(
+                num_tokens,
+                num_cols,
+                self._dim,
+                dtype=torch.bfloat16,
+                device=indices.device,
+            )
+            from sglang.kernels.ops.embeddings.engram_offload_lookup import (
+                engram_offload_dequant,
+            )
+
+            engram_offload_dequant(
+                buffers.staging,
+                self._scale.view(torch.uint8),
+                indices,
+                out,
+                num_embed=self._scale.shape[0],
+            )
+            return out
         staged = buffers.staging[: count * self._table.entry_bytes]
         # A5 has no E8M0 cast; use the device-table path's byte decoder.
         rows = (

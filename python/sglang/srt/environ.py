@@ -1343,6 +1343,10 @@ class Envs:
     # chunk up to this many tokens runs it too. Larger chunks keep the unfused
     # reference path.
     SGLANG_NPU_ENGRAM_GATE_FUSED_MAX_TOKENS = EnvInt(4096)
+    # Let the fused tile gate also cover decode/verify on a null-deployment
+    # engine, the same shapes the decode server already runs it on. Set false to
+    # fall back to the reference torch chain for A/B.
+    SGLANG_NPU_ENGRAM_GATE_FUSED_DECODE = EnvBool(True)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)
@@ -2241,6 +2245,17 @@ class Envs:
     SGLANG_DSV4_FP8_HCA_PERSIST_MIN_ROWS = EnvInt(15)
 
     SGLANG_OPT_ENGRAM_EXTEND_HASH = EnvBool(False)
+    # In-repo triton hash kernels on Ascend (A5): decode/verify/extend in one
+    # launch, decode also commits history in the same kernel. Validated
+    # bit-identical against the torch chain on A5 (42.5 us/step wall at T=32 vs
+    # 130 us eager torch). Takes precedence over the vendor tile hash below;
+    # set false to fall back to it, or to the torch chain with both off.
+    SGLANG_NPU_ENGRAM_HASH_TRITON = EnvBool(True)
+    # Vendor tile_kernels engram_hash on NPU: the xor/fold/mod chain in one
+    # kernel. Registered int32 hash params gate it; only reached when
+    # SGLANG_NPU_ENGRAM_HASH_TRITON is off (its measured A5 wall time, 64 us at
+    # T=32, loses to the triton kernel).
+    SGLANG_NPU_ENGRAM_HASH_TILELANG = EnvBool(True)
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)
@@ -2259,6 +2274,10 @@ class Envs:
     # layer 0. Off by default: pre-staging every Engram layer holds extra HBM
     # across the front layers and contends with compute for AIV cores.
     SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH = EnvBool(False)
+    # Fused triton encode + staged-row dequant around the vendor entry_gather
+    # (A5 e4m3 codes; see engram_offload_lookup.py). Set false to restore the
+    # eager encode_ids/dequant torch chain.
+    SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_LOOKUP = EnvBool(True)
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_PRE = EnvBool(True)
