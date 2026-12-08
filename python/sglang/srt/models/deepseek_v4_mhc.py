@@ -146,7 +146,6 @@ class HcSubLayer(NamedTuple):
     norm: RMSNorm
     tf32_parts: Optional[Any] = None
     bf16_parts: Optional[Any] = None
-    decode_pre_impl: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -676,8 +675,6 @@ def _npu_combine_premix(
     from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
 
     impl = _mhc_pre_impl()
-    if hc.decode_pre_impl and not get_forward().is_extend_in_batch:
-        impl = hc.decode_pre_impl
     # Standalone pre-mix is needed at model entry and after a residual change.
     # Select by the tensor/forward contract rather than hard-coding layer IDs.
     decode_sinkhorn = (

@@ -7,16 +7,12 @@ import torch
 
 
 class PreparedIndexQ(NamedTuple):
-    """FP4 query bytes, paired E8M0 scales and BF16 head weights."""
-
     packed: torch.Tensor
     scales: torch.Tensor
     weights: torch.Tensor
 
-    def first_rows(self, rows: int) -> "PreparedIndexQ":
-        return PreparedIndexQ(
-            self.packed[:rows], self.scales[:rows], self.weights[:rows]
-        )
+    def first_rows(self, rows):
+        return PreparedIndexQ(*(t[:rows] for t in self))
 
 
 @lru_cache(maxsize=None)
@@ -85,16 +81,16 @@ def split_dsa_projection(layer, x, x_mx, positions, slots, cache):
             pos_type,
         )
         store(
-            x=kv,
-            weight=layer.kv_norm.weight,
-            positions=positions,
-            cossin=table,
-            sin=None,
-            out_bf16=None,
-            out_quant=None,
-            out_sf=None,
-            kv_cache=cache[:, :, 0, :],
-            slot_mapping=slots,
+            kv,
+            layer.kv_norm.weight,
+            positions,
+            table,
+            None,
+            None,
+            None,
+            None,
+            cache[:, :, 0, :],
+            slots,
         )
 
     # The deployed fused QKV operator uses a factor of two before its MXFP8
@@ -115,8 +111,6 @@ def split_dsa_projection(layer, x, x_mx, positions, slots, cache):
     q_width = layer.n_local_heads * layer.head_dim
     qb = x.new_empty((rows, q_width + heads * width))
     deep_gemm.fp8_gemm_nt(activation, layer._v41f_qb_w, qb, recipe=(1, 1, 32))
-    # Join before the vector-heavy Index Q packing. This keeps the measured
-    # schedule in which the SWA store overlaps the Q projection GEMM.
     current.wait_stream(side)
 
     attn_q, index_q = qb.split((q_width, heads * width), dim=-1)
@@ -124,16 +118,16 @@ def split_dsa_projection(layer, x, x_mx, positions, slots, cache):
     scales = x.new_empty((rows, heads, width // 32), dtype=torch.uint8)
     pack = _transform(heads, width, indexer.rope_head_dim, 0.0, False, 1, pos_type)
     pack(
-        x=index_q.view(rows, heads, width),
-        weight=None,
-        positions=positions,
-        cossin=table,
-        sin=None,
-        out_bf16=None,
-        out_quant=packed.view(torch.int8),
-        out_sf=scales,
-        kv_cache=None,
-        slot_mapping=None,
+        index_q.view(rows, heads, width),
+        None,
+        positions,
+        table,
+        None,
+        None,
+        packed.view(torch.int8),
+        scales,
+        None,
+        None,
     )
     q = attn_q.contiguous().view(rows, layer.n_local_heads, layer.head_dim)
     return q, PreparedIndexQ(packed, scales.view(rows, heads, 2, 2), weights)

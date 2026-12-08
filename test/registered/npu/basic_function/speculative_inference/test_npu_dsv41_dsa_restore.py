@@ -17,13 +17,14 @@ def test_restore_padded_candidate_rows_on_replay(block_size):
     )
 
     candidates = torch.tensor(
-        [[9, 7, -1, 2147483647, 2, 5, 0, 4]], dtype=torch.int32, device="npu"
+        [[9, 7, -1, 3, 2, 5, 0, 4]], dtype=torch.int32, device="npu"
     )
+    offsets = torch.zeros(1, dtype=torch.int32, device="npu")
     ids = torch.empty_like(candidates)
-    restore = restore_candidate_indices_inplace_tl(8, 8, block_size)
+    restore = restore_candidate_indices_inplace_tl(8, 8, block_size, False)
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        restore(ids, candidates)
+        restore(ids, candidates, offsets)
     for first_block in (4, 11):
         candidates[0, 0] = first_block
         ids.copy_(
@@ -37,7 +38,7 @@ def test_restore_padded_candidate_rows_on_replay(block_size):
                         -1,
                         8 * block_size,
                         7 * block_size,
-                        3 * block_size,
+                        3,
                     ]
                 ]
             )
@@ -51,6 +52,6 @@ def test_restore_padded_candidate_rows_on_replay(block_size):
             -1,
             -1,
             4 * block_size,
-            -1,
+            first_block * block_size + 3,
         ]
         assert ids.cpu().tolist() == [expected]
