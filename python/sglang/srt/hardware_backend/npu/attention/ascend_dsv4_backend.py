@@ -1862,7 +1862,7 @@ class LowRatioCompressAscendBackendMixin:
         if self.use_dsv41_flashmla:
             # FlashMLA consumes physical pool slots: rewrite in place right
             # where QLI produced them, inheriting the capture topology.
-            self._dsv41_physicalize_cmp_indices(topk, ratio, forward_batch, layer.layer_id)
+            self._dsv41_physicalize_cmp_indices(topk, ratio, forward_batch)
         graph_state = getattr(fm, "dsv4_prefill_graph_state", None)
         if graph_state is not None:
             # One output per layer; the shared attribute only remembers the
@@ -1874,7 +1874,7 @@ class LowRatioCompressAscendBackendMixin:
         # which V4.1 has none of, and compress_layer_id collides across ratios.
 
     def _dsv41_physicalize_cmp_indices(
-        self, topk: torch.Tensor, ratio: int, forward_batch: ForwardBatch, layer_id: int
+        self, topk: torch.Tensor, ratio: int, forward_batch: ForwardBatch
     ) -> None:
         """Rewrite QLI's compressed logical indices into physical pool slots.
 
@@ -1934,13 +1934,6 @@ class LowRatioCompressAscendBackendMixin:
             tables = page_table.index_select(0, req_rows).contiguous()
             idx = topk.view(t, 1, width)
         convert_kv_index(idx, int(self.page_size) // ratio, lengths, tables)
-        # Guard: a -1 logical entry that still passes the length test
-        # makes the Triton kernel read block_tables[bid, -1] out of bounds,
-        # yielding a garbage physical slot and a wild attention address.
-        # Clamp the result into the layer's compressed pool.
-        cmp_buf = self.token_to_kv_pool.get_compress_buffer(layer_id, False)
-        cap = int(cmp_buf.shape[0]) * int(cmp_buf.shape[1])
-        topk.clamp_(-1, cap - 1)
 
     def _dsv41_index_k_store(self, layer, latent) -> None:
         """Project, norm, RoPE and quantize the index K into the split index
@@ -2769,13 +2762,6 @@ class LowRatioCompressAscendBackendMixin:
             full_locs.new_full((), -1),
         )
         slots = torch.where(valid, slots, slots.new_full((), -1))
-        # Guard: clamp to the layer's SWA pool rows so a garbage slot
-        # from a stale mapping/req_to_token read cannot fault the attention.
-        swa_pool = getattr(self.token_to_kv_pool, "swa_kv_pool", None)
-        if swa_pool is not None and getattr(swa_pool, "kv_buffer", None):
-            swa_buf = swa_pool.kv_buffer[0]
-            swa_cap = int(swa_buf.shape[0]) * int(swa_buf.shape[1])
-            slots.clamp_(-1, swa_cap - 1)
         indices.copy_(slots.to(torch.int32).unsqueeze(1))
         lengths.copy_(valid_len.to(torch.int32).unsqueeze(1))
         if not getattr(self, "_dsv41_paged_window_logged", False):
