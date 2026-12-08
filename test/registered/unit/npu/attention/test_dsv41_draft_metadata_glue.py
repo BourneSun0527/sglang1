@@ -43,6 +43,7 @@ def _reference(
     raw_out_loc,
     out_loc_count,
     cycle_state,
+    physical=False,
 ):
     t = int(positions.numel())
     bs = int(seq_lens.numel())
@@ -111,11 +112,23 @@ def _reference(
                 row[col] = start + col
             elif col < length:
                 row[col] = prefix + col - window_len
+        if physical:
+            # 528B: resolve each logical position through the ring page table.
+            prow = torch.full_like(row, -1)
+            for col in range(window + block):
+                if col < length:
+                    posv = int(row[col])
+                    lp = posv // page_size
+                    if 0 <= lp < logical_pages:
+                        pg = int(page_table[req, lp])
+                        prow[col] = pg * page_size + posv % page_size
+            row = prow
         for j in range(block):
             sparse[req * block + j, 0] = row
             sparse_len[req * block + j, 0] = length
-    for row in range(raw_bs * block, t):
-        sparse[row, 0, 0] = 0
+    if not physical:
+        for row in range(raw_bs * block, t):
+            sparse[row, 0, 0] = 0
 
     ratio_rows = {}
     for ratio in ratios:
@@ -265,6 +278,116 @@ class TestDraftMetadataGlue(unittest.TestCase):
         torch.testing.assert_close(page_table, ref["page_table"])
         torch.testing.assert_close(pos_dst, ref["ratio_rows"][2][0])
         torch.testing.assert_close(loc_dst, ref["ratio_rows"][2][1])
+
+    def test_matches_528b_physical_slots(self):
+        """528B: the fused seed + build_draft_swa_slots must match torch."""
+        from sglang.kernels.ops.speculative.dspark.draft_metadata_glue import (
+            build_draft_metadata,
+        )
+        from sglang.srt.hardware_backend.npu.dsv4.draft_swa_indices import (
+            build_draft_swa_slots,
+        )
+
+        device = "npu"
+        bs, block, window, topk, index_topk = 4, 4, 8, 8, 16
+        ring, page_size, logical_pages = 64, 16, 8
+        ring_pages = ring // page_size
+        raw_bs = 3
+        t = bs * block
+
+        seq_lens = torch.tensor([0, 3, 12, 20], dtype=torch.int32, device=device)
+        final_lens = seq_lens + block
+        positions = torch.arange(t, dtype=torch.int64, device=device) % 7
+        req_pool = torch.tensor([0, 1, 2, 3], dtype=torch.int64, device=device)
+        valid_from = torch.tensor([0, 0, 2, 10], dtype=torch.int32, device=device)
+        cycle_state = torch.zeros(bs, dtype=torch.int32, device=device)
+        raw_out_loc = torch.arange(t, dtype=torch.int64, device=device) * 2 + 16
+
+        live_mask = torch.zeros(t, dtype=torch.bool, device=device)
+        win_idx = torch.zeros((t, 1, topk), dtype=torch.int32, device=device)
+        win_len = torch.zeros((t, 1), dtype=torch.int32, device=device)
+        cmp_buf = torch.zeros((t, 1), dtype=torch.int32, device=device)
+        sparse = torch.zeros((t, 1, window + block), dtype=torch.int32, device=device)
+        sparse_len = torch.zeros((t, 1), dtype=torch.int32, device=device)
+        swa_loc = torch.zeros(t, dtype=torch.int64, device=device)
+        start_pos = torch.zeros(bs, dtype=torch.int32, device=device)
+        seqused = torch.zeros(bs, dtype=torch.int32, device=device)
+        actual_kv = torch.zeros(bs, dtype=torch.int32, device=device)
+        page_table = torch.zeros((bs, logical_pages), dtype=torch.int32, device=device)
+        pos_dst = torch.zeros(min(t, t // 2 + bs), dtype=torch.int64, device=device)
+        loc_dst = torch.zeros_like(pos_dst, dtype=torch.int32)
+
+        build_draft_metadata(
+            positions=positions,
+            seq_lens=seq_lens,
+            final_lens=final_lens,
+            req_pool=req_pool,
+            valid_from=valid_from,
+            floor=None,
+            cycle_state=cycle_state,
+            start_pos=start_pos,
+            seqused=seqused,
+            actual_kv=actual_kv,
+            live_mask=live_mask,
+            win_indices=win_idx,
+            win_lengths=win_len,
+            cmp_lengths=[cmp_buf],
+            ratios=[2],
+            sparse_indices=sparse,
+            sparse_lengths=sparse_len,
+            swa_loc=swa_loc,
+            page_table=page_table,
+            raw_rows=raw_bs * block,
+            raw_req=raw_bs,
+            window=window,
+            draft_width=block,
+            index_topk=index_topk,
+            ring=ring,
+            ring_pages=ring_pages,
+            page_size=page_size,
+            raw_out_loc=raw_out_loc,
+            out_loc_count=t,
+            ratio_rows=[(2, pos_dst, loc_dst, True)],
+            sparse_physical=True,
+        )
+        build_draft_swa_slots(
+            seq_lens[:raw_bs],
+            req_pool[:raw_bs],
+            valid_from,
+            page_table,
+            sparse,
+            sparse_len,
+            window=window,
+            draft_width=block,
+            page_size=page_size,
+        )
+
+        ref = _reference(
+            positions=positions,
+            seq_lens=seq_lens,
+            final_lens=final_lens,
+            req_pool=req_pool,
+            valid_from=valid_from,
+            floor=None,
+            block=block,
+            window=window,
+            topk=topk,
+            index_topk=index_topk,
+            ratios=[2],
+            ring=ring,
+            ring_pages=ring_pages,
+            page_size=page_size,
+            logical_pages=logical_pages,
+            raw_bs=raw_bs,
+            raw_out_loc=raw_out_loc,
+            out_loc_count=t,
+            cycle_state=None,
+            physical=True,
+        )
+
+        torch.testing.assert_close(sparse, ref["sparse"])
+        torch.testing.assert_close(sparse_len, ref["sparse_len"])
+        torch.testing.assert_close(page_table, ref["page_table"])
 
     def test_captures_and_replays(self):
         """The fused launch must be recordable in an aclgraph and replay it."""

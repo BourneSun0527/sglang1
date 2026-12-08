@@ -64,6 +64,7 @@ def _draft_row_meta_kernel(
     RING_PAGES: tl.constexpr,
     LOGICAL_PAGES: tl.constexpr,
     PAGE_P2: tl.constexpr,
+    SPARSE_PHYSICAL: tl.constexpr,
 ):
     row = tl.program_id(0)
     request = row // DRAFT_WIDTH
@@ -98,28 +99,32 @@ def _draft_row_meta_kernel(
         lens1 = tl.where(live, lens1, 0)
         tl.store(Cmp1 + row, lens1.to(tl.int32))
 
-    # Draft sparse logical positions: prefix window then the draft block.
-    raw = row < RAW_ROWS
-    prefix = tl.load(SeqLens + request, mask=raw, other=0).to(tl.int64)
-    start = tl.maximum(prefix - WINDOW, 0)
-    if HAS_VALID_FROM:
-        slot = tl.load(ReqPool + request, mask=raw, other=0).to(tl.int64)
-        vf = tl.load(ValidFrom + slot, mask=raw, other=0).to(tl.int64)
-        start = tl.maximum(start, vf)
-    window_len = tl.maximum(prefix - start, 0)
-    length = tl.where(prefix > 0, window_len + DRAFT_WIDTH, 0)
-    cols = tl.arange(0, SPARSE_P2)
-    p = tl.where(cols < window_len, start + cols, prefix + cols - window_len)
-    out = tl.where(cols < length, p, -1)
-    out = tl.where(raw, out, -1)
-    # Padding rows past the live prefix keep a legal first column.
-    out = tl.where((raw == 0) & (cols == 0), 0, out)
-    tl.store(
-        SparseIndices + row * SPARSE_WIDTH + cols,
-        out.to(tl.int32),
-        cols < SPARSE_WIDTH,
-    )
-    tl.store(SparseLengths + row, length.to(tl.int32))
+    # Draft sparse positions: prefix window then the draft block.  The 528B
+    # physical-slot layout resolves these through the page table in a separate
+    # launch (the seed above must land first), so this kernel writes only the
+    # logical-position layout.
+    if SPARSE_PHYSICAL == 0:
+        raw = row < RAW_ROWS
+        prefix = tl.load(SeqLens + request, mask=raw, other=0).to(tl.int64)
+        start = tl.maximum(prefix - WINDOW, 0)
+        if HAS_VALID_FROM:
+            slot = tl.load(ReqPool + request, mask=raw, other=0).to(tl.int64)
+            vf = tl.load(ValidFrom + slot, mask=raw, other=0).to(tl.int64)
+            start = tl.maximum(start, vf)
+        window_len = tl.maximum(prefix - start, 0)
+        length = tl.where(prefix > 0, window_len + DRAFT_WIDTH, 0)
+        cols = tl.arange(0, SPARSE_P2)
+        p = tl.where(cols < window_len, start + cols, prefix + cols - window_len)
+        out = tl.where(cols < length, p, -1)
+        out = tl.where(raw, out, -1)
+        # Padding rows past the live prefix keep a legal first column.
+        out = tl.where((raw == 0) & (cols == 0), 0, out)
+        tl.store(
+            SparseIndices + row * SPARSE_WIDTH + cols,
+            out.to(tl.int32),
+            cols < SPARSE_WIDTH,
+        )
+        tl.store(SparseLengths + row, length.to(tl.int32))
 
     # Ring row for the SWA slot map: slot * ring + position % ring.
     slot_full = tl.load(ReqPool + request).to(tl.int64)
@@ -218,12 +223,16 @@ def build_draft_metadata(
     raw_out_loc: torch.Tensor,
     out_loc_count: int,
     ratio_rows: Sequence[Tuple[int, torch.Tensor, torch.Tensor, bool]],
+    sparse_physical: bool = False,
 ) -> None:
     """Fill every draft-glue buffer in place.
 
     ``ratio_rows`` carries ``(ratio, pos_dst, loc_dst, compact)`` per low ratio;
     ``cmp_lengths`` carries the matching compressed top-k length buffers in the
-    same order.
+    same order.  ``sparse_physical`` selects the 528B layout: the sparse
+    positions are then resolved through the page table by a separate
+    ``build_draft_swa_slots`` launch after this one (the page-table seed must
+    land first), so this kernel leaves the sparse buffers untouched.
     """
     t = int(positions.numel())
     if t == 0:
@@ -283,6 +292,7 @@ def build_draft_metadata(
         int(ring_pages),
         logical_pages,
         triton.next_power_of_2(logical_pages),
+        bool(sparse_physical),
         num_warps=4,
     )
 

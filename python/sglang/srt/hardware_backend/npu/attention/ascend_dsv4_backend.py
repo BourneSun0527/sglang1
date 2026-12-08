@@ -6334,9 +6334,10 @@ class DeepseekV4AscendAttnBackend(
         """Whether this replay can use the fused draft metadata launch.
 
         Scoped to the DSpark draft worker's static verify replay with a SWA
-        ring and the logical-position sparse layout: the 528B physical-slot
-        layout already runs its own fused kernel, and ragged/CP replays keep
-        the eager chain.
+        ring; ragged/CP replays keep the eager chain.  The 528B physical-slot
+        layout is covered too: the fused launch seeds the page table and the
+        sparse slots are resolved by a follow-up ``build_draft_swa_slots``
+        launch (the seed must land first).
         """
         if not envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED.get():
             return False
@@ -6346,7 +6347,7 @@ class DeepseekV4AscendAttnBackend(
             return False
         if ctx.is_idle_replay or ctx.ragged_layout is not None:
             return False
-        if self._draft_swa_ring_size is None or self._draft_uses_528b:
+        if self._draft_swa_ring_size is None:
             return False
         fm = ctx.fm
         if getattr(fm, "request_window_layout", None) is not None:
@@ -6435,7 +6436,18 @@ class DeepseekV4AscendAttnBackend(
                 raw_out_loc=raw_out_loc,
                 out_loc_count=out_loc_count,
                 ratio_rows=ratio_rows,
+                sparse_physical=self._draft_uses_528b,
             )
+            if self._draft_uses_528b:
+                # The 528B layout stores physical slots; resolve them through
+                # the page table this launch just seeded.  A separate launch
+                # keeps the seed -> gather ordering the single kernel cannot.
+                self._build_draft_flashmla_slots(
+                    fm,
+                    ctx.live_seq_lens[:raw_bs],
+                    ctx.forward_batch.req_pool_indices[:raw_bs],
+                    w,
+                )
         except Exception:
             if _dsv41_is_capturing():
                 raise
