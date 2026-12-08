@@ -20,6 +20,7 @@ def _build_draft_swa_slots(
     DRAFT_WIDTH: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     SPARSE_WIDTH: tl.constexpr,
+    RING_SIZE: tl.constexpr,
 ):
     query = tl.program_id(0)
     request = query // DRAFT_WIDTH
@@ -27,8 +28,9 @@ def _build_draft_swa_slots(
     columns = tl.arange(0, SPARSE_WIDTH)
     prefix_len = tl.load(seq_lens + request, mask=live, other=0).to(tl.int32)
     start = tl.maximum(prefix_len - WINDOW, 0)
-    if valid_from is not None:
+    if RING_SIZE or valid_from is not None:
         pool_slot = tl.load(req_pool_indices + request, mask=live, other=0)
+    if valid_from is not None:
         start = tl.maximum(
             start, tl.load(valid_from + pool_slot, mask=live, other=0).to(tl.int32)
         )
@@ -40,12 +42,18 @@ def _build_draft_swa_slots(
         columns < window_len, start + columns, prefix_len + columns - window_len
     )
     logical_page = position // PAGE_SIZE
-    page = tl.load(
-        page_table + request * page_row_stride + logical_page,
-        mask=(columns < length) & (logical_page < num_pages),
-        other=-1,
-    )
-    physical = tl.where(page >= 0, page * PAGE_SIZE + position % PAGE_SIZE, -1)
+    valid = (columns < length) & (logical_page < num_pages)
+    if RING_SIZE:
+        # A page-aligned request ring already fixes the physical page mapping.
+        slot = pool_slot.to(tl.int32) * RING_SIZE + position % RING_SIZE
+        physical = tl.where(valid & (pool_slot >= 0), slot, -1)
+    else:
+        page = tl.load(
+            page_table + request * page_row_stride + logical_page,
+            mask=valid,
+            other=-1,
+        )
+        physical = tl.where(page >= 0, page * PAGE_SIZE + position % PAGE_SIZE, -1)
     tl.store(slots_out + query * SPARSE_WIDTH + columns, physical)
     tl.store(lengths_out + query, length)
 
@@ -61,12 +69,14 @@ def build_draft_swa_slots(
     window: int,
     draft_width: int,
     page_size: int,
+    ring_size: int = 0,
 ) -> None:
     """Fill [queries, 1, sparse_width] slots and [queries, 1] lengths in place.
 
     The graph bucket owns both output buffers. The live sequence lengths exclude
     request padding. Extra query rows get zero length and only -1 slots.
-    The page table has one row per request and contiguous page IDs within each row.
+    With a direct ring, only the captured page capacity is needed from the
+    table. Otherwise the kernel reads the per-request physical pages.
     """
     if slots_out.shape[0] == 0:
         return
@@ -74,7 +84,7 @@ def build_draft_swa_slots(
         seq_lens,
         req_pool_indices,
         valid_from,
-        page_table,
+        None if ring_size else page_table,
         slots_out,
         lengths_out,
         seq_lens.numel(),
@@ -84,4 +94,5 @@ def build_draft_swa_slots(
         draft_width,
         page_size,
         slots_out.shape[-1],
+        ring_size,
     )
