@@ -7,6 +7,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.dflash import selector_walk_triton
 
 # Launch geometry tuned on H100 for a ~150k vocabulary; TILE * TPP is the load block.
@@ -102,8 +103,14 @@ def _combine_lse(pm: torch.Tensor, ps: torch.Tensor) -> torch.Tensor:
 def _topk_lse_torch(
     logits: torch.Tensor, k: int
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    vals, ids = torch.topk(logits, k, dim=-1)
-    rowmax = vals[:, 0:1]  # topk is sorted descending
+    # Ascend's radix select only takes FP32. A BF16/FP16 logit widens exactly, so
+    # the selected values are unchanged; the lse below still runs on the original
+    # dtype to keep its rounding.
+    topk_logits = logits
+    if logits.device.type == "npu" and logits.dtype != torch.float32:
+        topk_logits = logits.float()
+    vals, ids = radix_topk(topk_logits, k)
+    rowmax = vals[:, 0:1].to(logits.dtype)  # topk is sorted descending
     sumexp = (logits - rowmax).exp().sum(dim=-1, dtype=torch.float32)
     lse = rowmax.squeeze(-1).to(torch.float32) + sumexp.log()
     return vals.float(), ids.to(torch.int64), lse
