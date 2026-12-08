@@ -1287,6 +1287,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         eps: float,
         freqs_cis: torch.Tensor,
         positions: torch.Tensor,
+        *,
+        rope_cache: dict[tuple[int, torch.dtype], tuple[torch.Tensor, torch.Tensor]]
+        | None = None,
     ) -> None:
         kv_out = torch_npu.npu_rms_norm(kv, kv_weight, eps)[0]
 
@@ -1294,13 +1297,19 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
 
         from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 
-        cos, sin = Dsv4NpuRoPE.for_freqs(freqs_cis).get_cos_sin(
-            positions,
-            kv_out.dtype,
-            view_4d=True,
-            allow_build=True,
-            cache_dtype=torch.float32,
-        )
+        key = (id(freqs_cis), kv_out.dtype)
+        cos_sin = rope_cache.get(key) if rope_cache is not None else None
+        if cos_sin is None:
+            cos_sin = Dsv4NpuRoPE.for_freqs(freqs_cis).get_cos_sin(
+                positions,
+                kv_out.dtype,
+                view_4d=True,
+                allow_build=True,
+                cache_dtype=torch.float32,
+            )
+            if rope_cache is not None:
+                rope_cache[key] = cos_sin
+        cos, sin = cos_sin
         Dsv4NpuRoPE.apply_rotary_mul_inplace(
             kv_out.reshape(kv_out.shape[0], -1, kv_out.shape[-1]),
             None,
@@ -1329,11 +1338,11 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         freqs_cis_list: List[torch.Tensor],
         positions: torch.Tensor,
     ) -> bool:
-        """Fuse the three DSpark draft stages' norm + rope + sink into one
-        Triton launch before the per-layer V4 FP8 store.
+        """Write DSpark context KV for all draft stages.
 
-        Returns False when the pool or inputs do not match the fast path; the
-        caller then runs the eager per-stage chain.
+        V4.1 528B writes share the position-gathered RoPE tensors. The legacy
+        V4 FP8 path fuses norm, RoPE and sink selection into one kernel.
+        Returning False lets the caller use the per-stage writer directly.
         """
         from sglang.srt.environ import envs
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
@@ -1359,10 +1368,32 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         if self.request_window is not None or self.swa_req_ring_size is None:
             return decide(False, "no draft ring or request_window set")
         pool = self.swa_kv_pool
-        if pool is None or pool.layout is not NPUDSV4KVLayout.V4_FP8:
-            return decide(False, "swa pool is not V4_FP8")
+        if pool is None or pool.layout not in (
+            NPUDSV4KVLayout.V4_FP8,
+            NPUDSV4KVLayout.V41_SWA_FP8,
+        ):
+            return decide(False, "unsupported SWA pool layout")
         if len(kvs) != 3 or len(layer_ids) != 3:
             return decide(False, f"stage count is {len(kvs)}, expected 3")
+        if pool.layout is NPUDSV4KVLayout.V41_SWA_FP8:
+            # All stages use the same positions within this commit. The
+            # gathered values must be rebuilt when the next commit runs.
+            rope_cache = {}
+            loc = swa_loc.to(torch.int64)
+            for layer_id, kv, weight, eps, freqs in zip(
+                layer_ids, kvs, kv_weights, eps_list, freqs_cis_list
+            ):
+                self.set_swa_key_buffer_radix_fused_norm_rope(
+                    layer_id,
+                    loc,
+                    kv,
+                    weight,
+                    eps,
+                    freqs,
+                    positions,
+                    rope_cache=rope_cache,
+                )
+            return decide(True, "3-stage 528B ring with shared RoPE gathers")
         if any(e != eps_list[0] for e in eps_list):
             return decide(False, "stage eps mismatch")
         rows = int(kvs[0].shape[0])
