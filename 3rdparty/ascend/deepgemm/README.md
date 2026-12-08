@@ -56,8 +56,10 @@ export SGLANG_OPT_DEEPGEMM_DECODE_SHARED_EXPERT=1
 ```
 
 Add these arguments to the PD Decode command. Use fixed worker roles, PP1/CP1
-and static expert placement. TP, attention DP and EP must have the same size
-(8 or 32), with matching TP and EP rank order.
+and static expert placement. TP, attention DP and EP must have the same size,
+with matching TP and EP rank order. MegaMoE specializes its kernel for the
+actual EP size. Use at least 2 and fewer than 256 ranks, and distribute the
+physical routed experts evenly across them.
 
 ```bash
 --disaggregation-mode decode \

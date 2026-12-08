@@ -233,11 +233,12 @@ def _validate_deepgemm_prefill(view: Any, *, decode: bool = False) -> None:
             or view.attn_cp_size != 1
             or view.tp_size != view.attn_dp_size
             or view.tp_size != view.ep_size
-            or view.tp_size not in (8, 32)
         ):
             raise ValueError(
-                "DeepGEMM Decode requires fixed roles, PP1/CP1 and TP=DP=EP=8 or 32"
+                "DeepGEMM Decode requires fixed roles, PP1/CP1 and TP=attention DP=EP"
             )
+        if not 2 <= view.ep_size < 256:
+            raise ValueError("DeepGEMM Decode requires 2 <= EP size < 256")
     elif (view.nnodes, view.pp_size, view.attn_cp_size) != (1, 1, 1) or (
         view.tp_size,
         view.attn_dp_size,
