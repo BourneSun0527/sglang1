@@ -225,17 +225,11 @@ class AscendOpsDispatcher(BaseDispatcher):
         is_arch35 = is_npu_arch35()
         self._fused_group = self.ep_group
         if self.moe_ascend_ops_config.fused_op_provider == "deepgemm":
-            if (
-                not is_arch35
-                or self.ep_size not in (8, 32)
-                or (
-                    dist.get_process_group_ranks(self.tp_group)
-                    != dist.get_process_group_ranks(self.ep_group)
-                )
-            ):
-                raise ValueError(
-                    "AscendOps DeepGEMM requires Ascend 950 with identical TP/EP rank order"
-                )
+            if not is_arch35:
+                raise ValueError("AscendOps DeepGEMM requires Ascend 950")
+            tp_ranks = dist.get_process_group_ranks(self.tp_group)
+            if tp_ranks != dist.get_process_group_ranks(self.ep_group):
+                raise ValueError("AscendOps DeepGEMM requires identical TP/EP rank order")
             # Reuse the existing communicator and its HCCL resources.
             self._fused_group = self.tp_group
         if self.moe_ascend_ops_config.prefill == "fused_op":
