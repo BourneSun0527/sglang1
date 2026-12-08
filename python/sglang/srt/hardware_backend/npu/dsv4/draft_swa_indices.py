@@ -41,16 +41,18 @@ def _build_draft_swa_slots(
     position = tl.where(
         columns < window_len, start + columns, prefix_len + columns - window_len
     )
-    logical_page = position // PAGE_SIZE
-    valid = (columns < length) & (logical_page < num_pages)
+    valid = columns < length
     if RING_SIZE:
-        # A page-aligned request ring already fixes the physical page mapping.
+        # Positions are nonnegative. Bound them in tokens without translating
+        # them to logical pages, then wrap within the selected request's ring.
+        valid &= position < num_pages * PAGE_SIZE
         slot = pool_slot.to(tl.int32) * RING_SIZE + position % RING_SIZE
         physical = tl.where(valid & (pool_slot >= 0), slot, -1)
     else:
+        logical_page = position // PAGE_SIZE
         page = tl.load(
             page_table + request * page_row_stride + logical_page,
-            mask=valid,
+            mask=valid & (logical_page < num_pages),
             other=-1,
         )
         physical = tl.where(page >= 0, page * PAGE_SIZE + position % PAGE_SIZE, -1)
@@ -88,7 +90,7 @@ def build_draft_swa_slots(
         slots_out,
         lengths_out,
         seq_lens.numel(),
-        page_table.stride(0),
+        0 if ring_size else page_table.stride(0),
         page_table.shape[1],
         window,
         draft_width,

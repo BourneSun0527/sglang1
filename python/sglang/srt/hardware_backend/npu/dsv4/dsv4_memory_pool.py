@@ -18,7 +18,7 @@ the cycle request-bank ABI instead. There is no paged state allocator or
 from __future__ import annotations
 
 import logging
-from typing import List, Optional, Tuple
+from typing import Iterable, List, Optional, Tuple
 
 import torch
 import torch_npu
@@ -35,6 +35,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     get_a3_c2_state_bank_count,
     use_dsv41_mqsmla_kv_layout,
 )
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
     DSV4IndexerBufferInfo,
@@ -50,6 +51,28 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 from sglang.srt.runtime_context import get_schedule
 
 logger = logging.getLogger(__name__)
+
+
+def _gather_swa_rope(
+    freqs_cis: torch.Tensor, positions: torch.Tensor, dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return Dsv4NpuRoPE.for_freqs(freqs_cis).get_cos_sin(
+        positions, dtype, view_4d=True, cache_dtype=torch.float32
+    )
+
+
+def _apply_swa_rope(
+    kv: torch.Tensor, rope_dim: int, cos: torch.Tensor, sin: torch.Tensor
+) -> None:
+    rows, head_dim = kv.shape[0], kv.shape[-1]
+    Dsv4NpuRoPE.apply_rotary_mul_inplace(
+        kv.reshape(rows, -1, head_dim), None, cos, sin, qk_nope_dim=head_dim - rope_dim
+    )
+
+
+def _zero_dead_swa_rows(cache: torch.Tensor, dead: torch.Tensor) -> torch.Tensor:
+    rows = dead.reshape(-1, *([1] * (cache.dim() - 1)))
+    return torch.where(rows, cache.new_zeros(()), cache)
 
 
 @triton.jit
@@ -1020,8 +1043,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         """Map -1 rows to ``sink`` and zero their payload, without a host sync."""
         dead = loc < 0
         loc = torch.where(dead, loc.new_full((), sink), loc)
-        rows = dead.reshape(-1, *([1] * (cache.dim() - 1)))
-        return torch.where(rows, cache.new_zeros(()), cache), loc
+        return _zero_dead_swa_rows(cache, dead), loc
 
     def set_swa_buffer(
         self,
@@ -1287,35 +1309,11 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         eps: float,
         freqs_cis: torch.Tensor,
         positions: torch.Tensor,
-        *,
-        rope_cache: dict[tuple[int, torch.dtype], tuple[torch.Tensor, torch.Tensor]]
-        | None = None,
     ) -> None:
         kv_out = torch_npu.npu_rms_norm(kv, kv_weight, eps)[0]
-
         rope_dim = freqs_cis.shape[-1] * 2
-
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
-
-        key = (id(freqs_cis), kv_out.dtype)
-        cos_sin = rope_cache.get(key) if rope_cache is not None else None
-        if cos_sin is None:
-            cos_sin = Dsv4NpuRoPE.for_freqs(freqs_cis).get_cos_sin(
-                positions,
-                kv_out.dtype,
-                view_4d=True,
-                allow_build=True,
-                cache_dtype=torch.float32,
-            )
-            if rope_cache is not None:
-                rope_cache[key] = cos_sin
-        cos, sin = cos_sin
-        Dsv4NpuRoPE.apply_rotary_mul_inplace(
-            kv_out.reshape(kv_out.shape[0], -1, kv_out.shape[-1]),
-            None,
-            cos,
-            sin,
-            qk_nope_dim=kv_out.shape[-1] - rope_dim,
+        _apply_swa_rope(
+            kv_out, rope_dim, *_gather_swa_rope(freqs_cis, positions, kv_out.dtype)
         )
 
         # Window and draft-ring stores resolve dead rows to their own sinks.
@@ -1326,6 +1324,35 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             swa_loc.to(torch.int64),
             kv_out,
         )
+
+    def _store_528b_draft_commit(
+        self,
+        pool: DSV41NPUSingleKVPool,
+        stages: Iterable[tuple[int, torch.Tensor, torch.Tensor, float, torch.Tensor]],
+        swa_loc: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> None:
+        # Every draft stage writes the same slots, with invalid rows sent to
+        # the ring sink. Resolve the shared destination once.
+        loc = swa_loc.to(torch.int64)
+        dead = loc < 0
+        loc = torch.where(dead, loc.new_full((), pool.size), loc)
+        # Positions can change on the next commit even when its buffer is reused.
+        rope_by_table = {}
+        for layer_id, kv, weight, eps, freqs in stages:
+            kv_out = torch_npu.npu_rms_norm(kv, weight, eps)[0]
+            key = (id(freqs), kv_out.dtype)
+            cos_sin = rope_by_table.get(key)
+            if cos_sin is None:
+                cos_sin = _gather_swa_rope(freqs, positions, kv_out.dtype)
+                rope_by_table[key] = cos_sin
+            _apply_swa_rope(kv_out, freqs.shape[-1] * 2, *cos_sin)
+            self._write_dsv41_packed_kv(
+                buf=pool.kv_buffer[self._swa_local_layer_id(layer_id)],
+                loc=loc,
+                cache=_zero_dead_swa_rows(kv_out, dead),
+                layout=pool.layout,
+            )
 
     def set_swa_key_buffer_radix_fused_norm_rope_stacked(
         self,
@@ -1375,30 +1402,15 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             return decide(False, "unsupported SWA pool layout")
         if len(kvs) != 3 or len(layer_ids) != 3:
             return decide(False, f"stage count is {len(kvs)}, expected 3")
-        if pool.layout is NPUDSV4KVLayout.V41_SWA_FP8:
-            # All stages use the same positions within this commit. The
-            # gathered values must be rebuilt when the next commit runs.
-            rope_cache = {}
-            loc = swa_loc.to(torch.int64)
-            for layer_id, kv, weight, eps, freqs in zip(
-                layer_ids, kvs, kv_weights, eps_list, freqs_cis_list
-            ):
-                self.set_swa_key_buffer_radix_fused_norm_rope(
-                    layer_id,
-                    loc,
-                    kv,
-                    weight,
-                    eps,
-                    freqs,
-                    positions,
-                    rope_cache=rope_cache,
-                )
-            return decide(True, "3-stage 528B ring with shared RoPE gathers")
-        if any(e != eps_list[0] for e in eps_list):
-            return decide(False, "stage eps mismatch")
         rows = int(kvs[0].shape[0])
         if rows == 0:
             return decide(True, "empty batch")
+        if pool.layout is NPUDSV4KVLayout.V41_SWA_FP8:
+            stages = zip(layer_ids, kvs, kv_weights, eps_list, freqs_cis_list)
+            self._store_528b_draft_commit(pool, stages, swa_loc, positions)
+            return decide(True, "3-stage 528B ring with shared RoPE gathers")
+        if any(e != eps_list[0] for e in eps_list):
+            return decide(False, "stage eps mismatch")
         if any(
             kv.ndim != 2
             or kv.shape[0] != rows
@@ -1411,7 +1423,6 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             return decide(False, "slot/position length mismatch")
 
         from sglang.kernels.ops.kvcache.dsv41_commit_kv import commit_kv_norm_rope
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 
         stacked = torch.stack(kvs, dim=1)
         _, rstd = torch_npu.npu_rms_norm(stacked, kv_weights[0], eps_list[0])
@@ -1423,13 +1434,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             key = id(freqs_cis)
             entry = rope_cache.get(key)
             if entry is None:
-                cos, sin = Dsv4NpuRoPE.for_freqs(freqs_cis).get_cos_sin(
-                    positions,
-                    torch.bfloat16,
-                    view_4d=True,
-                    allow_build=True,
-                    cache_dtype=torch.float32,
-                )
+                cos, sin = _gather_swa_rope(freqs_cis, positions, torch.bfloat16)
                 entry = (cos.reshape(rows, -1), sin.reshape(rows, -1))
                 rope_cache[key] = entry
             cos_list.append(entry[0])

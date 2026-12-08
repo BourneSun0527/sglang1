@@ -4151,6 +4151,7 @@ class DeepseekV4AscendAttnBackend(
         self._draft_uses_528b = False
         if getattr(model_runner, "is_draft_worker", False):
             self._validate_draft_window_rows()
+        self._draft_direct_swa_ring_size = self._resolve_direct_draft_swa_ring()
         self._dsv4_graph_tokens_per_req = int(model_runner.decode_num_tokens_per_req())
         # Draft workers run their own extend path; only the target trims late layers.
         self.enable_decoder_swa_bounded_replay: bool = (
@@ -4519,12 +4520,12 @@ class DeepseekV4AscendAttnBackend(
     def _draft_swa_ring_size(self) -> Optional[int]:
         return getattr(self.token_to_kv_pool, "swa_req_ring_size", None)
 
-    def _direct_draft_swa_ring_size(self) -> int:
+    def _resolve_direct_draft_swa_ring(self) -> int:
+        # The pool layout and ring capacity are fixed for the graph's lifetime.
         ring = self._draft_swa_ring_size
         if (
-            self._is_dspark_draft_worker
-            and self._draft_uses_528b
-            and ring is not None
+            self._draft_uses_528b
+            and ring
             and ring % self.page_size == 0
             and envs.SGLANG_NPU_DSV41_DRAFT_DIRECT_SWA_SLOTS.get()
         ):
@@ -5700,16 +5701,8 @@ class DeepseekV4AscendAttnBackend(
 
         seq_lens = ctx.live_seq_lens[: ctx.raw_bs]
         req_pool_indices = ctx.forward_batch.req_pool_indices[: ctx.raw_bs]
-        if ring_size := self._direct_draft_swa_ring_size():
-            self._build_draft_flashmla_slots(
-                ctx.fm,
-                seq_lens,
-                req_pool_indices,
-                ctx.tokens_per_bs,
-                ring_size=ring_size,
-            )
-            return
-        if self._draft_swa_ring_size is not None:
+        ring_size = self._draft_direct_swa_ring_size
+        if not ring_size and self._draft_swa_ring_size is not None:
             # The metadata graph has no CPU length mirror. Use its captured
             # table width so page planning stays on device.
             logical_pages = (
@@ -5729,7 +5722,11 @@ class DeepseekV4AscendAttnBackend(
 
         if self._draft_uses_528b:
             self._build_draft_flashmla_slots(
-                ctx.fm, seq_lens, req_pool_indices, ctx.tokens_per_bs
+                ctx.fm,
+                seq_lens,
+                req_pool_indices,
+                ctx.tokens_per_bs,
+                ring_size=ring_size,
             )
             return
 
@@ -5802,7 +5799,7 @@ class DeepseekV4AscendAttnBackend(
         if (
             not in_capture
             and forward_mode.is_target_verify()
-            and self._direct_draft_swa_ring_size()
+            and self._draft_direct_swa_ring_size
         ):
             return metadata
 
