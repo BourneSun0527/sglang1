@@ -1968,14 +1968,21 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _wants_early_verify_metadata(self) -> bool:
         """SGLANG_OPT_DSV41_TARGET_METADATA_EARLY, from facts fixed before the buffers
         are shared."""
+        device_type = torch.device(self.model_runner.device).type
         return (
             envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get()
             and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
             and not self.model_runner.is_draft_worker
             and self.model_runner.spec_algorithm.is_dspark()
             and not self.ragged_verify_mode
-            and torch.device(self.model_runner.device).type == "cuda"
-            and not get_parallel().attn_dp_enabled
+            and device_type in ("cuda", "npu")
+            # Upstream excludes CUDA attn-dp (its gathered-buffer interaction is
+            # untested there). The NPU A5 staging is per-rank: every DP rank
+            # captures its own verify graphs and stages its own local-batch
+            # metadata, and the glue replay body reads per-rank buffers only,
+            # while the DSV4.1 box recipe requires dp attention -- keeping the
+            # exclusion would make this port dead code on the target hardware.
+            and (device_type == "npu" or not get_parallel().attn_dp_enabled)
             and not self.require_gathered_buffer
             and not self.enable_two_batch_overlap
         )
@@ -2016,7 +2023,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         out_cache_loc: Optional[torch.Tensor],
         positions: torch.Tensor,
         max_seq_len: Optional[int],
-        after: torch.cuda.Event,
+        after,
     ) -> bool:
         """After the draft launch, stage the verify inputs and glue replay on a side
         stream waiting on ``after``; False when this batch cannot be staged."""
@@ -2026,10 +2033,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         bs = seq_lens.shape[0]
         num_tokens = bs * self.captured_req_width
         variant = self._early_variant_for(max_seq_len)
+        # With no attention variant machinery (e.g. the NPU A5 backend) every
+        # glue key carries variant None and the prep has no variant context, so
+        # the early stage shares the replay's glue key. With variants, only the
+        # candidate-filtered family stages early.
+        if self.attention_graph_variants is not None and (
+            variant not in DSV41_EARLY_VERIFY_VARIANTS
+        ):
+            early.discard()
+            return False
         key = self._glue_key(bs, str(ForwardMode.TARGET_VERIFY), variant)
         if (
             bs not in self.capture_bs
-            or variant not in DSV41_EARLY_VERIFY_VARIANTS
             or positions.shape[0] != num_tokens
             or out_cache_loc is None
             or out_cache_loc.shape[0] != num_tokens

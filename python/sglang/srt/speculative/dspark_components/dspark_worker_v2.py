@@ -109,7 +109,7 @@ from sglang.srt.utils import (
     is_hip,
     is_npu,
 )
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, create_device_event
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
@@ -468,12 +468,12 @@ class DSparkWorkerV2(BaseSpecWorker):
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
         # SGLANG_OPT_DSV41_TARGET_METADATA_EARLY: the static verify's inputs are final
         # after the head; the target runner stages their metadata beside the draft.
-        self._verify_inputs_ready: Optional[torch.cuda.Event] = (
-            torch.cuda.Event()
+        self._verify_inputs_ready = (
+            create_device_event(self.device)
             if envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get()
             and self._verify_planner.mode_value == "static"
             and not get_parallel().attn_dp_enabled
-            and torch.device(self.device).type == "cuda"
+            and torch.device(self.device).type in ("cuda", "npu")
             else None
         )
         static_mode = (

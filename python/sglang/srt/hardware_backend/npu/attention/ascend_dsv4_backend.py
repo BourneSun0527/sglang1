@@ -4209,7 +4209,6 @@ class DeepseekV4AscendAttnBackend(
     CompressorAscendBackendMixin,
     LowRatioCompressAscendBackendMixin,
 ):
-    _window_in_graph = False
     _verify_metadata_stream = None
     _DSV4_CP_LOCAL_FIELDS = (
         "actual_seq_lengths_q",
@@ -5149,7 +5148,7 @@ class DeepseekV4AscendAttnBackend(
             (not self._is_dspark_algorithm, "not DSpark"),
             (self.needs_cpu_seq_lens, "host sequence lengths"),
             # A request window is fine on NPU: its in-graph refresh runs via
-            # init_forward_metadata_in_graph (_window_in_graph), and the
+            # init_forward_metadata_in_graph (fm.window_in_graph), and the
             # out-of-graph prep then skips the window/kernel-metadata work.
             (get_parallel().attn_cp_size != 1, "context parallelism"),
             (
@@ -5214,6 +5213,10 @@ class DeepseekV4AscendAttnBackend(
                 forward_batch.forward_mode.is_decode()
                 or forward_batch.forward_mode.is_target_verify()
             )
+            # Verify metadata that moved out of the graph refreshes through the
+            # out-of-graph replay pipeline instead (glue-captured, or the
+            # early-staged side stream): its graph captures no window work.
+            and not getattr(fm, "dsv41_verify_metadata_out_of_graph", False)
         )
         if window_in_graph:
             controller.refresh_graph_in_graph(layout, forward_batch)
@@ -5233,8 +5236,10 @@ class DeepseekV4AscendAttnBackend(
                     graph_mode=forward_batch.forward_mode,
                 )
             )
-        if window_in_graph and torch.npu.is_current_stream_capturing():
-            self._window_in_graph = True
+        # Per-bucket marker for the replay refresh pipeline: whether this
+        # bucket's graph carries the window refresh (and thus the pipeline must
+        # not repeat it). Eager forwards stamp their throwaway metadata object.
+        fm.window_in_graph = bool(window_in_graph)
 
     def _build_in_graph_verify_attention_metadata(
         self, forward_batch: ForwardBatch
@@ -5384,6 +5389,15 @@ class DeepseekV4AscendAttnBackend(
 
         metadata.start_pos = torch.zeros(bs, dtype=torch.int32, device=device)
         metadata.seqused = torch.zeros(bs, dtype=torch.int32, device=device)
+        metadata.dsv41_verify_metadata_out_of_graph = (
+            self._dsv4_has_low_ratio
+            and self._is_dspark_algorithm
+            and not self.is_draft_worker
+            and forward_mode.is_target_verify()
+            and ragged_layout is None
+            and is_npu_arch35()
+            and envs.SGLANG_NPU_DSV41_VERIFY_METADATA_OUT_OF_GRAPH.get()
+        )
         metadata.dsv41_verify_metadata_in_graph = (
             self._dsv4_has_low_ratio
             and self._is_dspark_algorithm
@@ -5391,6 +5405,7 @@ class DeepseekV4AscendAttnBackend(
             and forward_mode.is_target_verify()
             and ragged_layout is None
             and is_npu_arch35()
+            and not metadata.dsv41_verify_metadata_out_of_graph
         )
         metadata.dsv41_verify_metadata_multi_stream = (
             metadata.dsv41_verify_metadata_in_graph
@@ -6223,7 +6238,7 @@ class DeepseekV4AscendAttnBackend(
         window_layout = getattr(ctx.fm, "request_window_layout", None)
         if (
             window_layout is not None
-            and not self._window_in_graph
+            and not getattr(ctx.fm, "window_in_graph", False)
             and self.request_window_controller is not None
         ):
             # Eager fallback for capture paths without the in-graph hook.
@@ -6255,7 +6270,7 @@ class DeepseekV4AscendAttnBackend(
         self._refresh_graph_swa_metadata_direct(ctx)
         self._refresh_graph_dspark_sparse_metadata(ctx)
         if not verify_metadata_in_graph and (
-            window_layout is None or not self._window_in_graph
+            window_layout is None or not getattr(ctx.fm, "window_in_graph", False)
         ):
             self._refresh_graph_kernel_metadata(ctx)
 
