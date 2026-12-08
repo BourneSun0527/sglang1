@@ -1791,6 +1791,9 @@ class LowRatioCompressAscendBackendMixin:
         freqs_cis = layer.freqs_cis
         table = Dsv4NpuRoPE.for_freqs(freqs_cis, getattr(layer, "rotary_emb", None))
         rope_dim = freqs_cis.shape[-1] * 2
+        # Projection and normalization use the replay inputs. The RoPE
+        # positions and compressed write slots come from the metadata stream.
+        self._join_verify_attention_metadata()
         cos, sin = table.get_cos_sin(
             getattr(fm, f"positions_cmp_padding_c{ratio}"),
             kv.dtype,
@@ -2115,12 +2118,6 @@ class LowRatioCompressAscendBackendMixin:
                 f"DeepSeek-V4.1 QLI for layer {layer.layer_id} is missing the "
                 "compressed index page table."
             )
-        # seqused_k is the compressed history length, cmp_residual_k its
-        # unfinished-group remainder. Verify must derive both from the batch's
-        # FINAL KV length (it includes the rows this block writes); decode
-        # keeps reading seq_lens. Both are graph inputs refreshed every replay,
-        # never a captured metadata buffer.
-        kv_lens = self._dsv41_qli_kv_lens(forward_batch)
         # Same index_topk the metadata op and the graph buffer are sized with.
         topk = self._dsv4_index_topk
         key = (
@@ -2134,6 +2131,10 @@ class LowRatioCompressAscendBackendMixin:
                 f"DeepSeek-V4.1 QLI for layer {layer.layer_id} has no {key}; the "
                 "kernel-metadata builder must run before the source layers."
             )
+        self.join_verify_index_metadata()
+        seqused_k, cmp_residual_k = self._dsv41_index_input_lengths(
+            forward_batch, ratio, with_residual=True
+        )
         result = _ds41_ops().quant_lightning_indexer_dsl(
             q=q_packed,
             k=k,
@@ -2143,8 +2144,8 @@ class LowRatioCompressAscendBackendMixin:
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
             cu_seqlens_k=None,
             seqused_q=None,
-            seqused_k=(kv_lens // ratio).to(torch.int32),
-            cmp_residual_k=(None if ratio == 1 else (kv_lens % ratio).to(torch.int32)),
+            seqused_k=seqused_k,
+            cmp_residual_k=cmp_residual_k,
             block_table=page_table.to(torch.int32),
             output_idx_offset=None,
             metadata=metadata,
@@ -2236,6 +2237,10 @@ class LowRatioCompressAscendBackendMixin:
             )
         topk = self._dsv4_index_topk
         pool = self.token_to_kv_pool
+        self.join_verify_index_metadata()
+        seqused_k, _ = self._dsv41_index_input_lengths(
+            forward_batch, ratio, with_residual=False
+        )
         indices, _ = _ds41_ops().quant_sparse_lightning_indexer_dsl(
             q=q_packed,
             k=pool.get_index_k(layer.layer_id),
@@ -2247,7 +2252,7 @@ class LowRatioCompressAscendBackendMixin:
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
             cu_seqlens_k=None,
             seqused_q=None,
-            seqused_k=(self._dsv41_qli_kv_lens(forward_batch) // ratio).to(torch.int32),
+            seqused_k=seqused_k,
             # Only mask_mode=3 with cmp_ratio != 1 needs it; consumers are
             # ratio-1 layers.
             cmp_residual_k=None,
@@ -2294,6 +2299,21 @@ class LowRatioCompressAscendBackendMixin:
         if final is not None and 0 < bs <= int(final.numel()):
             return final[:bs].to(torch.int64)
         return forward_batch.seq_lens.to(torch.int64)
+
+    def _dsv41_index_input_lengths(
+        self, forward_batch: ForwardBatch, ratio: int, *, with_residual: bool
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Read per-bucket verify inputs or derive them for this forward."""
+        bounds = getattr(self.forward_metadata, "dsv41_verify_index_lengths", None)
+        if bounds is not None:
+            lengths, residual = bounds[ratio]
+            return lengths, residual if with_residual else None
+        kv_lens = self._dsv41_qli_kv_lens(forward_batch)
+        lengths = (kv_lens // ratio).to(torch.int32)
+        residual = (
+            (kv_lens % ratio).to(torch.int32) if with_residual and ratio != 1 else None
+        )
+        return lengths, residual
 
     def _dsv41_actual_seq_lens_kv(self, forward_batch: ForwardBatch) -> torch.Tensor:
         """Eager final KV lengths, device-only (the AICPU metadata chain must
@@ -4293,6 +4313,7 @@ class DeepseekV4AscendAttnBackend(
     LowRatioCompressAscendBackendMixin,
 ):
     _window_in_graph = False
+    _verify_metadata_stream = None
     _DSV4_CP_LOCAL_FIELDS = (
         "actual_seq_lengths_q",
         "actual_seq_lengths_q_pa",
@@ -4439,8 +4460,10 @@ class DeepseekV4AscendAttnBackend(
             and not is_npu_arch35()
         )
         self._validate_spec_support(model_runner.spec_algorithm)
+        self._draft_uses_528b = False
         if getattr(model_runner, "is_draft_worker", False):
             self._validate_draft_window_rows()
+        self._draft_direct_swa_ring_size = self._resolve_direct_draft_swa_ring()
         self._dsv4_graph_tokens_per_req = int(model_runner.decode_num_tokens_per_req())
         # Draft workers run their own extend path; only the target trims late layers.
         self.enable_decoder_swa_bounded_replay: bool = (
@@ -4667,12 +4690,7 @@ class DeepseekV4AscendAttnBackend(
             )
 
     def _validate_draft_window_rows(self) -> None:
-        """A draft worker's window rows must match the V4 sparse-attention op.
-
-        The pool builder pins a draft worker to the V4 generation while the
-        dispatch above infers it from the emptied ratio list; a mismatch otherwise
-        surfaces inside the op at the first graph capture.
-        """
+        """Select the Draft reader from the allocated SWA row format."""
         if not is_npu_arch35():
             return
         swa_pool = getattr(self.token_to_kv_pool, "swa_kv_pool", None)
@@ -4685,6 +4703,12 @@ class DeepseekV4AscendAttnBackend(
         expected = swa_pool.dsv4_arch35_packed_kv_dim
         layout = getattr(swa_pool, "layout", None)
         rows = getattr(swa_pool, "kv_cache_total_dim", None)
+        if self._is_dspark_draft_worker and layout is NPUDSV4KVLayout.V41_SWA_FP8:
+            if rows != 528:
+                raise ValueError(f"DSpark FlashMLA requires 528B SWA rows, got {rows}")
+            _dsv41_flashmla_failfast()
+            self._draft_uses_528b = True
+            return
         if layout is not NPUDSV4KVLayout.V4_FP8 or rows != expected:
             raise ValueError(
                 "draft SWA pool must use the V4 row format the V4 sparse-attention "
@@ -4723,6 +4747,31 @@ class DeepseekV4AscendAttnBackend(
                 forward_batch.seq_lens.to(torch.int32) + block_size
             )
 
+        if self._draft_swa_ring_size is not None:
+            fm.swa_page_table = self._draft_ring_page_table(
+                req_pool_indices=forward_batch.req_pool_indices,
+                logical_pages=self._draft_logical_pages(
+                    forward_batch.seq_lens_cpu,
+                    block_size,
+                    seq_lens=forward_batch.seq_lens,
+                ),
+            )
+
+        if self._draft_uses_528b:
+            seq_lens = forward_batch.seq_lens
+            rows = max(
+                seq_lens.numel() * block_size, forward_batch.out_cache_loc.numel()
+            )
+            width = _dspark_sparse_width(self._dsv4_sliding_window_size, block_size)
+            fm.ori_sparse_indices = seq_lens.new_empty(
+                (rows, 1, width), dtype=torch.int32
+            )
+            fm.ori_topk_length = seq_lens.new_empty((rows, 1), dtype=torch.int32)
+            self._build_draft_flashmla_slots(
+                fm, seq_lens, forward_batch.req_pool_indices, block_size
+            )
+            return
+
         ori_sparse_indices, ori_topk_length = self._build_dspark_sparse_metadata(
             seq_lens=forward_batch.seq_lens,
             block_size=block_size,
@@ -4754,21 +4803,50 @@ class DeepseekV4AscendAttnBackend(
         # adapter maps explicit A5 sparse attention to the released -1/-1 ABI.
         fm.ori_win_left = self._dsv4_sliding_window_size + block_size - 1
         fm.ori_win_right = 0
-        if self._draft_swa_ring_size is not None:
-            # Both generations index the draft ring through this per-request
-            # table; the default table targets the full paged pool.
-            fm.swa_page_table = self._draft_ring_page_table(
-                req_pool_indices=forward_batch.req_pool_indices,
-                logical_pages=self._draft_logical_pages(
-                    forward_batch.seq_lens_cpu,
-                    block_size,
-                    seq_lens=forward_batch.seq_lens,
-                ),
-            )
+
+    def _build_draft_flashmla_slots(
+        self,
+        metadata: ForwardMetadata,
+        seq_lens: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        draft_width: int,
+        *,
+        ring_size: int = 0,
+    ) -> None:
+        from sglang.srt.hardware_backend.npu.dsv4.draft_swa_indices import (
+            build_draft_swa_slots,
+        )
+
+        # In this layout ori_sparse_indices stores physical slots. All Draft
+        # layers read the same metadata, including when a graph bucket replays.
+        build_draft_swa_slots(
+            seq_lens,
+            req_pool_indices,
+            getattr(self.token_to_kv_pool, "swa_valid_from", None),
+            metadata.swa_page_table,
+            metadata.ori_sparse_indices,
+            metadata.ori_topk_length,
+            window=self._dsv4_sliding_window_size,
+            draft_width=draft_width,
+            page_size=self.page_size,
+            ring_size=ring_size,
+        )
 
     @property
     def _draft_swa_ring_size(self) -> Optional[int]:
         return getattr(self.token_to_kv_pool, "swa_req_ring_size", None)
+
+    def _resolve_direct_draft_swa_ring(self) -> int:
+        # The pool layout and ring capacity are fixed for the graph's lifetime.
+        ring = self._draft_swa_ring_size
+        if (
+            self._draft_uses_528b
+            and ring
+            and ring % self.page_size == 0
+            and envs.SGLANG_NPU_DSV41_DRAFT_DIRECT_SWA_SLOTS.get()
+        ):
+            return ring
+        return 0
 
     def _seed_draft_graph_page_table(self, bs, tokens_per_req) -> None:
         if not self._is_dspark_draft_worker:
@@ -5107,7 +5185,8 @@ class DeepseekV4AscendAttnBackend(
         # Sizes come from the V4 kernels' ABI rather than from probing synthetic
         # inputs. c1a/c4a/c128a/li_quant serve the V4 kernels; V4.1 sizes its own
         # buffers through the ds41 probes.
-        if self._dsv4_has_c4 or self.is_draft_worker:
+        legacy_draft_metadata = self.is_draft_worker and not self._draft_uses_528b
+        if self._dsv4_has_c4 or legacy_draft_metadata:
             attention_metadata_size = (
                 npu_attention_ops.get_mixed_quant_sparse_flash_mla_metadata_size()
                 if is_npu_arch35()
@@ -5134,7 +5213,7 @@ class DeepseekV4AscendAttnBackend(
                 dtype=torch.int32,
                 device=device,
             )
-        elif self.is_draft_worker:
+        elif legacy_draft_metadata:
             # A draft worker empties the ratio list, so it matches neither
             # generation gate -- but its decode graphs still run the SWA
             # kernels, whose one dispatch table is c1a_metadata.
@@ -5224,6 +5303,9 @@ class DeepseekV4AscendAttnBackend(
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         fm = self.forward_metadata
+        verify_in_graph = getattr(fm, "dsv41_verify_metadata_in_graph", False)
+        if verify_in_graph:
+            fm.dsv41_verify_metadata_events = None
         controller = self.request_window_controller
         layout = getattr(fm, "request_window_layout", None)
         window_in_graph = (
@@ -5239,21 +5321,12 @@ class DeepseekV4AscendAttnBackend(
         if window_in_graph:
             controller.refresh_graph_in_graph(layout, forward_batch)
 
-        if getattr(fm, "dsv41_verify_metadata_in_graph", False):
-            # The runner stages positions and full-cache slots at fixed addresses.
-            # Replay also refreshes seqused in place, with zero for padding and idle.
-            self._write_dsv41_verify_rows(
-                fm,
-                forward_batch.positions.reshape(-1).to(torch.int64),
-                forward_batch.out_cache_loc.reshape(-1).to(torch.int64),
-                fm.seqused,
-                self._dsv4_graph_tokens_per_req,
-            )
-            self._refresh_graph_dsv41_index_page_tables(fm)
-            self._dsv41_attention_kernel_metadata(forward_batch)
-            # QLI needs unclamped final lengths, including zero for idle rows.
-            kv_lens = fm.actual_seq_lengths_kv.masked_fill(fm.seqused == 0, 0)
-            self._dsv41_index_kernel_metadata(forward_batch, kv_lens=kv_lens)
+        if verify_in_graph:
+            if fm.dsv41_verify_metadata_multi_stream:
+                self._launch_verify_metadata_stream(forward_batch)
+            else:
+                self._build_in_graph_verify_attention_metadata(forward_batch)
+                self._build_in_graph_verify_index_metadata(forward_batch)
         elif window_in_graph:
             self._refresh_graph_kernel_metadata(
                 SimpleNamespace(
@@ -5265,6 +5338,82 @@ class DeepseekV4AscendAttnBackend(
             )
         if window_in_graph and torch.npu.is_current_stream_capturing():
             self._window_in_graph = True
+
+    def _build_in_graph_verify_attention_metadata(
+        self, forward_batch: ForwardBatch
+    ) -> None:
+        fm = self.forward_metadata
+        # Replay stages positions, slots and seqused at fixed addresses.
+        self._write_dsv41_verify_rows(
+            fm,
+            forward_batch.positions.reshape(-1).to(torch.int64),
+            forward_batch.out_cache_loc.reshape(-1).to(torch.int64),
+            fm.seqused,
+            self._dsv4_graph_tokens_per_req,
+        )
+        self._dsv41_attention_kernel_metadata(forward_batch)
+
+    def _build_in_graph_verify_index_metadata(
+        self, forward_batch: ForwardBatch
+    ) -> None:
+        fm = self.forward_metadata
+        self._refresh_graph_dsv41_index_page_tables(fm)
+        bounds = fm.dsv41_verify_index_lengths
+        if bounds is not None:
+            # Replays overwrite the bucket's buffers before signaling index-ready.
+            final_lens = self._dsv41_qli_kv_lens(forward_batch)
+            for ratio, (lengths, residual) in bounds.items():
+                lengths.copy_(final_lens // ratio)
+                if residual is not None:
+                    residual.copy_(final_lens % ratio)
+        # Dispatch scheduling uses zero for idle rows. Indexer compute keeps
+        # the graph's original final lengths, including the padding sentinel.
+        kv_lens = fm.actual_seq_lengths_kv.masked_fill(fm.seqused == 0, 0)
+        self._dsv41_index_kernel_metadata(forward_batch, kv_lens=kv_lens)
+
+    def _launch_verify_metadata_stream(self, forward_batch: ForwardBatch) -> None:
+        # Scheduler-owned pool mappings are read while staging the page tables
+        # and refreshing the request window on the caller's stream. The side
+        # stream reads only graph-owned snapshots, so it can run past the
+        # scheduler's shared-read-done marker.
+        fm = self.forward_metadata
+        current = torch.npu.current_stream()
+        stream = self._verify_metadata_stream
+        if stream is None:
+            # Rehearsal initializes this handle before real graph capture.
+            stream = self._verify_metadata_stream = torch.npu.Stream()
+        stream.wait_stream(current)
+        with torch.npu.stream(stream):
+            self._build_in_graph_verify_attention_metadata(forward_batch)
+            attention_ready = stream.record_event()
+            self._build_in_graph_verify_index_metadata(forward_batch)
+            index_ready = stream.record_event()
+        # Publish the pair only after both builders finish recording.
+        fm.dsv41_verify_metadata_events = (attention_ready, index_ready)
+
+    def _join_verify_attention_metadata(self) -> None:
+        """Wait before the first read of compression or attention metadata."""
+        fm = self.forward_metadata
+        events = getattr(fm, "dsv41_verify_metadata_events", None)
+        if events is not None:
+            attention_ready, index_ready = events
+            if attention_ready is not None:
+                torch.npu.current_stream().wait_event(attention_ready)
+                fm.dsv41_verify_metadata_events = (None, index_ready)
+
+    def join_verify_index_metadata(self) -> None:
+        """Join index preparation once, before consumption or at forward exit."""
+        fm = self.forward_metadata
+        events = getattr(fm, "dsv41_verify_metadata_events", None)
+        if events is not None:
+            # The later event also covers completion of the attention metadata.
+            _, index_ready = events
+            torch.npu.current_stream().wait_event(index_ready)
+            fm.dsv41_verify_metadata_events = None
+
+    def discard_verify_metadata_events(self) -> None:
+        """Release capture-local event handles after a failed forward."""
+        self.forward_metadata.dsv41_verify_metadata_events = None
 
     def _init_dsv4_graph_metadata(
         self,
@@ -5346,6 +5495,27 @@ class DeepseekV4AscendAttnBackend(
             and ragged_layout is None
             and is_npu_arch35()
         )
+        metadata.dsv41_verify_metadata_multi_stream = (
+            metadata.dsv41_verify_metadata_in_graph
+            and envs.SGLANG_NPU_DSV41_VERIFY_METADATA_MULTI_STREAM.get()
+            # Keep this graph path scoped to a single pipeline stage.
+            and get_parallel().pp_size == 1
+        )
+        metadata.dsv41_verify_index_lengths = None
+        if (
+            metadata.dsv41_verify_metadata_multi_stream
+            and get_parallel().attn_cp_size == 1
+        ):
+            # CP can supply layer-local KV lengths; share only one global view.
+            metadata.dsv41_verify_index_lengths = {
+                ratio: (
+                    torch.empty(bs, dtype=torch.int32, device=device),
+                    torch.empty(bs, dtype=torch.int32, device=device)
+                    if ratio != 1
+                    else None,
+                )
+                for ratio in self._dsv41_low_ratios()
+            }
         metadata.kernel_metadata = {}
         if (
             not is_npu_arch35()
@@ -5393,7 +5563,7 @@ class DeepseekV4AscendAttnBackend(
                 }
             )
             metadata.c4_topk_indices = self.graph_metadata["c4_topk_indices"][:T, :]
-        elif self.is_draft_worker:
+        elif self.is_draft_worker and not self._draft_uses_528b:
             # Draft worker decode graphs run the SWA kernels only; c1a is the
             # one dispatch table they read. Replay refreshes it in place via
             # _refresh_graph_kernel_metadata.
@@ -5931,16 +6101,48 @@ class DeepseekV4AscendAttnBackend(
 
         if ctx.is_idle_replay:
             dst.fill_(-1)
-            dst[:, :, 0] = 0
+            if not self._draft_uses_528b:
+                dst[:, :, 0] = 0
             topk_dst.zero_()
+            return
+
+        seq_lens = ctx.live_seq_lens[: ctx.raw_bs]
+        req_pool_indices = ctx.forward_batch.req_pool_indices[: ctx.raw_bs]
+        ring_size = self._draft_direct_swa_ring_size
+        if not ring_size and self._draft_swa_ring_size is not None:
+            # The metadata graph has no CPU length mirror. Use its captured
+            # table width so page planning stays on device.
+            logical_pages = (
+                self.graph_metadata["swa_page_table"].shape[1]
+                if ctx.live_host is None
+                else self._draft_logical_pages(
+                    ctx.live_host[: ctx.raw_bs],
+                    ctx.tokens_per_bs,
+                    seq_lens=seq_lens,
+                )
+            )
+            table = self._draft_ring_page_table(
+                req_pool_indices=req_pool_indices,
+                logical_pages=logical_pages,
+            )
+            self._copy_page_table_into_graph("swa_page_table", table)
+
+        if self._draft_uses_528b:
+            self._build_draft_flashmla_slots(
+                ctx.fm,
+                seq_lens,
+                req_pool_indices,
+                ctx.tokens_per_bs,
+                ring_size=ring_size,
+            )
             return
 
         # The graph replay view leaves ``out_cache_loc`` unpadded, so metadata is
         # built for real requests only.
         src, src_len = self._build_dspark_sparse_metadata(
-            seq_lens=ctx.live_seq_lens[: ctx.raw_bs],
+            seq_lens=seq_lens,
             block_size=ctx.tokens_per_bs,
-            req_pool_indices=ctx.forward_batch.req_pool_indices[: ctx.raw_bs],
+            req_pool_indices=req_pool_indices,
         )
         src = src.unsqueeze(1)
         if (
@@ -5960,21 +6162,6 @@ class DeepseekV4AscendAttnBackend(
             dst[src.shape[0] :, :, 0] = 0
         topk_dst.zero_()
         topk_dst[: src_len.shape[0], 0].copy_(src_len)
-
-        if self._draft_swa_ring_size is not None:
-            table = self._draft_ring_page_table(
-                req_pool_indices=ctx.forward_batch.req_pool_indices[: ctx.raw_bs],
-                logical_pages=(
-                    self._draft_logical_pages(
-                        ctx.live_host[: ctx.raw_bs],
-                        ctx.tokens_per_bs,
-                        seq_lens=ctx.live_seq_lens[: ctx.raw_bs],
-                    )
-                    if ctx.live_host is not None
-                    else self.graph_metadata["swa_page_table"].shape[1]
-                ),
-            )
-            self._copy_page_table_into_graph("swa_page_table", table)
 
     def _refresh_graph_kernel_metadata(self, ctx) -> None:
         fm = ctx.fm
@@ -6013,6 +6200,15 @@ class DeepseekV4AscendAttnBackend(
         req_pool_indices = forward_batch.req_pool_indices
         forward_mode = forward_batch.forward_mode
         spec_info = forward_batch.spec_info
+
+        # The direct 528B draft reader consumes explicit SWA slots. Skip the
+        # generic logical page-table refresh when this graph builds its slots.
+        if (
+            not in_capture
+            and forward_mode.is_target_verify()
+            and self._draft_direct_swa_ring_size
+        ):
+            return metadata
 
         # Host-free replay path (NPU A5 DSV4.1): the metadata glue graph
         # captures this prep, so no per-replay host max_len may be read.  Copy
@@ -6746,7 +6942,6 @@ class DeepseekV4AscendAttnBackend(
             self._build_seq_metadata_prefill(forward_batch)
             return fm
         fm.kernel_metadata = self._compute_kernel_metadata(forward_batch)
-
         if self._dsv4_compress_ratios:
             self._build_npu_compress_metadata(
                 forward_batch,
@@ -7045,6 +7240,9 @@ class DeepseekV4AscendAttnBackend(
         actual_seq_lengths_q_pa: torch.Tensor,
         actual_seq_lengths_kv: torch.Tensor,
     ) -> dict:
+        if self._draft_uses_528b:
+            # FlashMLA reads the SWA indices and lengths directly.
+            return {}
         fm = self.forward_metadata
         if self._is_dsv41_a3_dspark_draft:
             return {"c1a_metadata": self._dsv41_a3_draft_kernel_metadata(bs)}
@@ -7202,6 +7400,7 @@ class DeepseekV4AscendAttnBackend(
                 layer_id=layer.layer_id, swa_k=k, forward_batch=forward_batch
             )
         if self._dsv4_has_low_ratio:
+            self._join_verify_attention_metadata()
             # V4.1 runs every ratio through the low-ratio body (A5 FlashMLA /
             # A3 SMLA): both sides are explicit sparse indices, ratio 0 included.
             result = self._forward_low_ratio_attention(
@@ -7254,6 +7453,35 @@ class DeepseekV4AscendAttnBackend(
             **self._dsv41_a3_draft_attention_kwargs(metadata=fm),
         )
 
+    def _forward_draft_flashmla_swa(
+        self,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        attn_sink: Optional[torch.Tensor],
+        ori_kv: torch.Tensor,
+    ) -> torch.Tensor:
+        from sglang.srt.hardware_backend.npu.attention.dsv41_flashmla_adapter import (
+            dsv41_flashmla_decode,
+        )
+
+        fm = self.forward_metadata
+        lengths = fm.ori_topk_length
+        rows = lengths.shape[0]
+        out = dsv41_flashmla_decode(
+            q[:rows],
+            k_cache=ori_kv.view(torch.uint8),
+            indices=fm.ori_sparse_indices,
+            topk_length=lengths.reshape(-1),
+            sinks=self._dsv41_attention_sinks(
+                attn_sink, q.device, int(self._dsv4_q_head_num)
+            ),
+            softmax_scale=layer.scaling,
+            live_rows=None,
+        )
+        if out.shape[0] < q.shape[0]:
+            out = F.pad(out, (0, 0, 0, 0, 0, q.shape[0] - out.shape[0]))
+        return out
+
     def _forward_swa(
         self,
         q: torch.Tensor,
@@ -7264,6 +7492,8 @@ class DeepseekV4AscendAttnBackend(
         fm = self.forward_metadata
         pool = self.token_to_kv_pool
         ori_kv = pool.get_swa_buffer(layer.layer_id)
+        if self._draft_uses_528b:
+            return self._forward_draft_flashmla_swa(q, layer, attn_sink, ori_kv)
         if self._is_dsv41_a3_dspark_draft:
             indices = getattr(fm, "ori_sparse_indices", None)
             num_rows = q.shape[0] if indices is None else indices.shape[0]

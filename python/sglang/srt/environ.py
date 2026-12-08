@@ -1333,6 +1333,8 @@ class Envs:
     # two-step path.
     SGLANG_NPU_V41F_QKV_LORA = EnvBool(True)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
+    # Overlap A5 V4.1 DSpark verify metadata with the model prelude in the graph.
+    SGLANG_NPU_DSV41_VERIFY_METADATA_MULTI_STREAM = EnvBool(False)
     # Largest prefill chunk whose Engram gate may use the fused tile kernel; the
     # kernel was validated on decode/verify shapes and tiles rows, so a prefill
     # chunk up to this many tokens runs it too. Larger chunks keep the unfused
@@ -2312,6 +2314,11 @@ class Envs:
     # the three per-stage kv_compress_epilog launches. Falls back to the
     # validated epilog when the kernel cannot match the row layout.
     SGLANG_NPU_DSV41_FUSED_COMMIT_KV_QUANT = EnvBool(True)
+    # Build physical SWA slots directly in the A5 528B DSpark draft graph.
+    SGLANG_NPU_DSV41_DRAFT_DIRECT_SWA_SLOTS = EnvBool(False)
+    # Share RoPE gathers across the three 528B draft context-KV writers.
+    SGLANG_NPU_DSV41_DRAFT_SHARE_COMMIT_ROPE = EnvBool(False)
+    SGLANG_NPU_DSPARK_SWA_528B = EnvBool(False)
     # DeepSeek-V4.1 bounded-replay tail: the tail runs no compressor (the source
     # layer's compressed KV / index K is written before the tail starts), so the
     # ratio row compaction that only feeds the compress kernels is dead work.

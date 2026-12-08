@@ -67,9 +67,8 @@ class AscendOpsConfig:
 
     @cached_property
     def uses_deepgemm_shared_expert(self) -> bool:
-        # With decode=low_latency, only Prefill uses DeepGEMM. When Decode
-        # also uses MegaMoE, shared fusion is opt-in for the target model.
-        # Weight packing and EP registration must agree on this choice.
+        # Fixed DeepGEMM Prefill workers fuse the shared expert by default.
+        # When Decode uses MegaMoE, both target and draft use the opt-in.
         return self.fused_op_provider == "deepgemm" and (
             self.decode == "low_latency"
             or envs.SGLANG_OPT_DEEPGEMM_DECODE_SHARED_EXPERT.get()
@@ -234,11 +233,12 @@ def _validate_deepgemm_prefill(view: Any, *, decode: bool = False) -> None:
             or view.attn_cp_size != 1
             or view.tp_size != view.attn_dp_size
             or view.tp_size != view.ep_size
-            or view.tp_size not in (8, 32)
         ):
             raise ValueError(
-                "DeepGEMM Decode requires fixed roles, PP1/CP1 and TP=DP=EP=8 or 32"
+                "DeepGEMM Decode requires fixed roles, PP1/CP1 and TP=attention DP=EP"
             )
+        if not 2 <= view.ep_size < 256:
+            raise ValueError("DeepGEMM Decode requires 2 <= EP size < 256")
     elif (view.nnodes, view.pp_size, view.attn_cp_size) != (1, 1, 1) or (
         view.tp_size,
         view.attn_dp_size,
@@ -306,9 +306,11 @@ def resolve_ascend_ops_speculative_draft(view: Any) -> dict:
     ):
         _validate_dspark_mega_moe_geometry(view, target, draft)
     logger.info(
-        "Effective AscendOps MoE modes: target=%s, draft=%s, target_shared_expert=%s",
+        "Effective AscendOps MoE modes: target=%s, draft=%s, "
+        "target_shared_expert=%s, draft_shared_expert=%s",
         target,
         draft if has_draft else None,
         target.uses_deepgemm_shared_expert,
+        deepgemm_draft and draft.uses_deepgemm_shared_expert,
     )
     return {"speculative_moe_a2a_backend": "ascend_ops"}

@@ -204,6 +204,38 @@ class TestHandoffStash(CustomTestCase):
         self.assertIsNone(mxfp8_handoff.take(rows[: _ROWS // 2]))
 
 
+class TestDraftFfnHandoff(_HandoffOn):
+    def test_ffn_preserves_the_tagged_activation(self):
+        from sglang.srt.models.deepseek_v4_platform_stage import NonCudaDSparkMixin
+
+        rows = torch.zeros(_ROWS, _HIDDEN, dtype=torch.bfloat16)
+        sym_buffer = _symmetric_buffer()
+        staged = mxfp8_handoff.mega_moe_destination(_moe(sym_buffer), _ROWS)
+        self.assertIsNotNone(staged)
+        mxfp8_handoff.stage(rows, staged)
+        moe_output = torch.ones_like(rows)
+
+        def run_moe(x, _batch, **kwargs):
+            self.assertIs(x, rows)
+            self.assertIs(mxfp8_handoff.take(x, buffer=sym_buffer, routed=True), staged)
+            return moe_output
+
+        draft = SimpleNamespace(dim=_HIDDEN, _run_moe_ffn_dp_sync=run_moe)
+        self.assertIs(NonCudaDSparkMixin._run_ffn(draft, rows, None), moe_output)
+
+    def test_ffn_restores_the_shape_of_batched_input(self):
+        from sglang.srt.models.deepseek_v4_platform_stage import NonCudaDSparkMixin
+
+        x = torch.arange(_ROWS * _HIDDEN).view(2, _ROWS // 2, _HIDDEN)
+
+        def run_moe(rows, _batch, **kwargs):
+            self.assertEqual(rows.shape, (_ROWS, _HIDDEN))
+            return rows + 1
+
+        draft = SimpleNamespace(dim=_HIDDEN, _run_moe_ffn_dp_sync=run_moe)
+        torch.testing.assert_close(NonCudaDSparkMixin._run_ffn(draft, x, None), x + 1)
+
+
 class TestVendorProbe(CustomTestCase):
     def test_the_probe_follows_the_installed_kernel_signature(self):
         def with_fp8(*, y_fp8=None, y_gemm_sf=None, y_routed_sf=None):

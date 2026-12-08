@@ -1029,10 +1029,7 @@ class DeepseekV2MoE(nn.Module):
         self._fuse_ascend_shared_expert = False
         if _is_npu and get_moe_a2a_backend().is_ascend_ops():
             modes = self.experts.dispatcher.moe_ascend_ops_config
-            self._fuse_ascend_shared_expert = (
-                not getattr(self.experts, "is_draft", False)
-                and modes.uses_deepgemm_shared_expert
-            )
+            self._fuse_ascend_shared_expert = modes.uses_deepgemm_shared_expert
             if self._fuse_ascend_shared_expert:
                 if not (
                     self._shared_expert_tp1
