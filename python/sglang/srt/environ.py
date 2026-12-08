@@ -1338,6 +1338,10 @@ class Envs:
     # chunk up to this many tokens runs it too. Larger chunks keep the unfused
     # reference path.
     SGLANG_NPU_ENGRAM_GATE_FUSED_MAX_TOKENS = EnvInt(4096)
+    # Let the fused tile gate also cover decode/verify on a null-deployment
+    # engine, the same shapes the decode server already runs it on. Set false to
+    # fall back to the reference torch chain for A/B.
+    SGLANG_NPU_ENGRAM_GATE_FUSED_DECODE = EnvBool(True)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)

@@ -2041,20 +2041,27 @@ class EngramEmbedding(nn.Module):
 def _engram_gate_fused_supported(forward_batch, x: torch.Tensor) -> bool:
     """Whether the tile-kernel gate covers this step's shape.
 
-    Decode and target verify on the decode server are the shapes it was
-    validated on. A prefill chunk runs the identical per-row math and the kernel
-    tiles rows, so extend is allowed up to
-    ``SGLANG_NPU_ENGRAM_GATE_FUSED_MAX_TOKENS``; larger chunks keep the unfused
-    reference path, and prefill disaggregation is untouched.
+    Decode and target verify are the shapes it was validated on; they run the
+    kernel on a decode server and, behind
+    ``SGLANG_NPU_ENGRAM_GATE_FUSED_DECODE``, on a null-deployment engine too. A
+    prefill chunk runs the identical per-row math and the kernel tiles rows, so
+    extend is allowed up to ``SGLANG_NPU_ENGRAM_GATE_FUSED_MAX_TOKENS``; larger
+    chunks keep the unfused reference path, and prefill disaggregation is
+    untouched.
     """
     mode = forward_batch.forward_mode
     if get_disagg().disaggregation_mode == "decode":
         return mode.is_decode() or mode.is_target_verify()
-    return (
-        get_disagg().disaggregation_mode == "null"
-        and mode.is_extend_without_speculative()
-        and x.shape[0] <= envs.SGLANG_NPU_ENGRAM_GATE_FUSED_MAX_TOKENS.get()
-    )
+    if get_disagg().disaggregation_mode == "null":
+        # Decode/verify are the shapes the kernel was validated on; without this
+        # they fall back to the ~50-op reference torch chain every step.
+        if mode.is_decode() or mode.is_target_verify():
+            return envs.SGLANG_NPU_ENGRAM_GATE_FUSED_DECODE.get()
+        return (
+            mode.is_extend_without_speculative()
+            and x.shape[0] <= envs.SGLANG_NPU_ENGRAM_GATE_FUSED_MAX_TOKENS.get()
+        )
+    return False
 
 
 def engram_gate(
@@ -2069,6 +2076,7 @@ def engram_gate(
     gate_basis: torch.Tensor | None = None,
     *,
     forward_batch: ForwardBatch | None = None,
+    weight_fused: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """x [T, hc_mult, dim]; kv [T, (hc_mult + 1) * dim] holds one key per hc copy
     followed by the shared value. Adds the gated value to every copy, except in rows
@@ -2105,10 +2113,14 @@ def engram_gate(
         op = get_tile_kernels_op(x.device, "engram", "engram_gate_fwd")
         if op is not None:
             image_mask = None if input_ids is None else input_ids == image_token_id
+            if weight_fused is None:
+                # The fused fp32 product is a constant of the loaded weights;
+                # callers that skip the cache keep paying for it every step.
+                weight_fused = q_weight.float() * k_weight.float()
             return op(
                 x,
                 kv.view(x.shape[0], 5, 5120),
-                q_weight.float() * k_weight.float(),
+                weight_fused,
                 None,
                 eps,
                 clamp_value,
@@ -2240,6 +2252,28 @@ class Engram(nn.Module):
         )
         self.q_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
+        self._weight_fused: Optional[torch.Tensor] = None
+
+    def fused_gate_weight(self) -> torch.Tensor:
+        """``q_weight * k_weight`` in fp32, computed once after weight load.
+
+        The tile-kernel gate takes the product pre-fused; recomputing it per
+        step costs a float multiply and two casts inside the decode graph. The
+        vendor ``fused_weight`` op matches the reference math exactly.
+        """
+        if self._weight_fused is None:
+            from sglang.srt.hardware_backend.npu.dsv41_tile_kernels import (
+                get_tile_kernels_op,
+            )
+
+            op = get_tile_kernels_op(self.q_weight.device, "engram", "fused_weight")
+            if op is not None:
+                self._weight_fused = op(self.q_weight.data, self.k_weight.data)
+            else:
+                self._weight_fused = (
+                    self.q_weight.data.float() * self.k_weight.data.float()
+                )
+        return self._weight_fused
 
     def forward(
         self,
@@ -2283,6 +2317,7 @@ class Engram(nn.Module):
             self.image_token_id,
             gate_basis,
             forward_batch=forward_batch,
+            weight_fused=self.fused_gate_weight(),
         )
 
     def prefetch(
