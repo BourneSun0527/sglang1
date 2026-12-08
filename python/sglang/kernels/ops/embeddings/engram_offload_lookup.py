@@ -90,9 +90,9 @@ def _engram_offload_dequant_kernel(
     vals = tl.load(
         staging_ptr.to(tl.pointer_type(tl.float8e4nv)) + row * DIM + offs
     ).to(tl.float32)
-    idx = tl.load(
-        ids_ptr + (row // ids_c) * ids_s0 + (row % ids_c) * ids_s1
-    ).to(tl.int64)
+    idx = tl.load(ids_ptr + (row // ids_c) * ids_s0 + (row % ids_c) * ids_s1).to(
+        tl.int64
+    )
     safe = idx < num_embed
     exps = tl.load(
         scale_ptr.to(tl.pointer_type(tl.uint8))
