@@ -6657,6 +6657,28 @@ class DeepseekV4ForCausalLM(
             ):
                 self_attn.indexer.compressor.apply_ape_hotfix()
             self_attn.refresh_attn_sink_cache()
+            indexer = getattr(self_attn, "indexer", None)
+            if (
+                _is_npu
+                and envs.SGLANG_NPU_DSV41_DECODE_POSTOPS.get()
+                and self_attn.compress_ratio in (1, 2)
+                and getattr(indexer, "owns_k", False)
+            ):
+                import torch_npu
+                from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+                if is_npu_arch35():
+                    # Keep both graph inputs at stable addresses on weight reload.
+                    wk_nz = torch_npu.npu_format_cast(
+                        indexer.wk.weight.detach(), torch_npu.Format.FRACTAL_NZ
+                    )
+                    norm_fp32 = indexer.k_norm.weight.detach().float()
+                    if hasattr(indexer, "_decode_wk_nz"):
+                        indexer._decode_wk_nz.copy_(wk_nz)
+                        indexer._decode_k_norm_fp32.copy_(norm_fp32)
+                    else:
+                        indexer.register_buffer("_decode_wk_nz", wk_nz, persistent=False)
+                        indexer.register_buffer("_decode_k_norm_fp32", norm_fp32, persistent=False)
             layer.refresh_mhc_norm_weight_cache()
         layers = self.model.layers
         for i, layer in enumerate(layers):

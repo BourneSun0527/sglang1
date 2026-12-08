@@ -8,7 +8,10 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.hardware_backend.npu.dsv4.dsv41_dense_mqa import PagedMqaRows
+from sglang.srt.hardware_backend.npu.dsv4.dsv41_dense_mqa import (
+    PagedMqaRows,
+    as_paged_mqa_inputs,
+)
 from sglang.srt.hardware_backend.npu.dsv4.dsv41_paged_mqa_metadata import (
     expand_index_page_row,
     query_owner_and_length,
@@ -43,8 +46,14 @@ def _selected_token_count(count, last_block, length, BLOCK: tl.constexpr):
 
 @triton.jit(
     do_not_specialize=[
-        "requests", "page_cols", "page_stride", "page_col_stride", "block_cols",
-        "candidate_row_stride", "candidate_col_stride", "count_stride",
+        "requests",
+        "page_cols",
+        "page_stride",
+        "page_col_stride",
+        "block_cols",
+        "candidate_row_stride",
+        "candidate_col_stride",
+        "count_stride",
     ]
 )
 def _prepare_c1_rows(
@@ -137,9 +146,11 @@ def _restore_logical_ids(
     col = tl.arange(0, TILE)
     ptr = ids + row * row_stride + col
     compact = tl.load(ptr, col < k, -1)
-    picked = compact >= 0
-    block = tl.load(candidates + row * block_cols + compact // BLOCK, picked, 0)
-    result = tl.where(picked, block * BLOCK + compact % BLOCK, -1)
+    picked = (compact >= 0) & (compact < block_cols * BLOCK)
+    block = tl.load(candidates + row * block_cols + compact // BLOCK, picked, -1)
+    result = tl.where(
+        (block >= 0) & (block != 2147483647), block * BLOCK + compact % BLOCK, -1
+    )
     tl.store(ptr, result, col < k)
 
 
@@ -174,8 +185,7 @@ def _prepare_plan(
     padded_blocks = blocks.new_empty((rows, block_cols))
     compact_lens = final_lens.new_empty(rows, dtype=torch.int32)
     if source_rows is not None:
-        # The paged source already expanded the same C1 page table. Reuse
-        # that geometry and preserve the sorted prefix emitted by DeepSelect.
+        # Reuse the source's page rows and DeepSelect's sorted block prefix.
         lengths, owners, row_pages = source_rows
         causal_lens = lengths.view(-1)
         _prepare_ordered_c1_blocks[(rows,)](
@@ -192,26 +202,37 @@ def _prepare_plan(
             triton.next_power_of_2(block_cols),
             num_warps=1,
         )
-        schedule = make_schedule(
-            causal_lens, row_pages, owners, page_size, padded_blocks, torch.int8, block_size
+        sorted_blocks = padded_blocks
+    else:
+        page_cols = page_table.shape[1]
+        causal_lens = final_lens.new_empty(rows, dtype=torch.int32)
+        owners = final_lens.new_empty(rows, dtype=torch.int32)
+        row_pages = page_table.new_empty((rows, page_cols))
+        _prepare_c1_rows[(rows,)](
+            final_lens,
+            cu_query_lens,
+            page_table,
+            blocks,
+            counts,
+            padded_blocks,
+            causal_lens,
+            owners,
+            row_pages,
+            compact_lens,
+            final_lens.numel(),
+            page_cols,
+            page_table.stride(0),
+            page_table.stride(1),
+            block_cols,
+            blocks.stride(0),
+            blocks.stride(1),
+            counts.stride(0),
+            block_size,
+            triton.next_power_of_2(block_cols),
+            num_warps=1,
         )
-        return _C1Plan(padded_blocks, compact_lens, schedule)
-
-    page_cols = page_table.shape[1]
-    causal_lens = final_lens.new_empty(rows, dtype=torch.int32)
-    owners = final_lens.new_empty(rows, dtype=torch.int32)
-    row_pages = page_table.new_empty((rows, page_cols))
-    _prepare_c1_rows[(rows,)](
-        final_lens, cu_query_lens, page_table, blocks, counts, padded_blocks,
-        causal_lens, owners, row_pages, compact_lens,
-        final_lens.numel(), page_cols, page_table.stride(0), page_table.stride(1),
-        block_cols, blocks.stride(0), blocks.stride(1), counts.stride(0),
-        block_size, triton.next_power_of_2(block_cols),
-        num_warps=1,
-    )
-    # QLI chooses candidates by score. DeepGEMM merges sorted logical
-    # block lists and uses only each row's valid prefix.
-    sorted_blocks = padded_blocks.sort(dim=1).values
+        # QLI emits candidates in score order. DeepGEMM walks logical blocks.
+        sorted_blocks = padded_blocks.sort(dim=1).values
     schedule = make_schedule(
         causal_lens, row_pages, owners, page_size, sorted_blocks, torch.int8, block_size
     )
@@ -236,7 +257,7 @@ def c1_decode_topk(
 ):
     """Gather candidate KV once and score it with each consumer layer's own Q."""
     score, make_schedule, select = c1_mqa_ops()
-    rows, heads, width = q.shape
+    rows = q.size(0)
     if rows == 0:
         return final_lens.new_empty((0, k), dtype=torch.int32)
     scope = get_forward_context()
@@ -265,27 +286,48 @@ def c1_decode_topk(
         )
     else:
         plan = state.plan
-    q_packed = q.view(torch.int8).unsqueeze(1)
-    q_scales = scales.view(rows, 1, heads, -1).view(torch.int16)
+    query, kv = as_paged_mqa_inputs(q, scales, packed_cache, page_size)
     block_cols = plan.blocks.shape[1]
     logits = score(
-        (q_packed, q_scales), packed_cache.view(-1, page_size, 1, width + 4),
-        weights, plan.schedule, block_cols, block_size,
+        query,
+        kv,
+        weights,
+        plan.schedule,
+        block_cols,
+        block_size,
     )
     _, indices = select(
-        logits, k, end=plan.compact_lens, indices_type=torch.int32,
-        sorted_index=True, idx_oob_fill_value=-1, return_value=False,
+        logits,
+        k,
+        end=plan.compact_lens,
+        indices_type=torch.int32,
+        sorted_index=True,
+        idx_oob_fill_value=-1,
+        return_value=False,
     )
     # The Ascend restore kernel copies 32-byte aligned int32 rows into UB.
-    if split_dsa and indices.stride(0) % 8 == 0 and block_cols % 8 == 0 and block_cols <= 4096:
-        from .dsv41_restore_candidate_indices import restore_candidate_indices_inplace_tl
+    if (
+        split_dsa
+        and block_size in (8, 16)
+        and indices.stride(0) % 8 == 0
+        and block_cols % 8 == 0
+        and block_cols <= 4096
+    ):
+        from .dsv41_restore_candidate_indices import (
+            restore_candidate_indices_inplace_tl,
+        )
 
-        restore = restore_candidate_indices_inplace_tl(k, block_cols, block_size, False)
-        # The no-offset specialization does not read the last argument.
-        restore(indices, plan.blocks, plan.compact_lens)
+        restore = restore_candidate_indices_inplace_tl(k, block_cols, block_size)
+        restore(indices, plan.blocks)
     else:
         _restore_logical_ids[(rows,)](
-            indices, plan.blocks, block_cols, k, indices.stride(0), block_size,
-            triton.next_power_of_2(k), num_warps=1,
+            indices,
+            plan.blocks,
+            block_cols,
+            k,
+            indices.stride(0),
+            block_size,
+            triton.next_power_of_2(k),
+            num_warps=1,
         )
     return indices

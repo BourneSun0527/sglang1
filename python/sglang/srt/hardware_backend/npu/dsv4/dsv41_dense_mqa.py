@@ -102,22 +102,26 @@ def prepare_dense_plan(
     row_metadata = prepare_dense_rows(
         final_lens, cu_query_lens, page_table, rows, compress_ratio
     )
-    schedule = make_schedule(
-        row_metadata.lengths, heads, row_metadata.requests
-    )
+    schedule = make_schedule(row_metadata.lengths, heads, row_metadata.requests)
     return DenseMqaPlan(row_metadata, schedule)
 
 
-def score_index_pages(score, q, scales, weights, packed_cache, page_size, plan):
+def as_paged_mqa_inputs(q, scales, packed_cache, page_size):
+    """View the FP4 bytes and paired scale bytes using the DeepGEMM ABI."""
     rows, heads, width = q.shape
-    lengths, requests, page_table = plan.rows
     q_data = q.view(torch.int8).unsqueeze(1)
     q_scales = scales.view(rows, 1, heads, 4).view(torch.int16)
     # DeepGEMM's tensor shape describes the bytes per entry. The actual page
     # packs all keys first and then all scales (use_ascend_kv_layout=False).
+    return (q_data, q_scales), packed_cache.view(-1, page_size, 1, width + 4)
+
+
+def score_index_pages(score, q, scales, weights, packed_cache, page_size, plan):
+    lengths, requests, page_table = plan.rows
+    query, kv = as_paged_mqa_inputs(q, scales, packed_cache, page_size)
     return score(
-        (q_data, q_scales),
-        packed_cache.view(-1, page_size, 1, width + 4),
+        query,
+        kv,
         weights,
         lengths,
         page_table,

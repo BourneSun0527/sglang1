@@ -67,15 +67,18 @@ def mhc_pre_reuse_fp32(
     weights = pre if pre_mix is None else pre_mix.float()
     # This vector reduction has been checked against CANN for the V4.1 Flash
     # four-stream layout. Other layouts keep the native FP32 sum.
-    if fused_sinkhorn:
-        # Preserve the reference FP32 weighted sum used in decode.
-        y = (x.float() * weights.unsqueeze(-1)).sum(1).to(x.dtype)
-    elif x.shape[1:] == (4, 5120):
+    from sglang.srt.environ import envs
+
+    if x.shape[1:] == (4, 5120) and (
+        not fused_sinkhorn or envs.SGLANG_NPU_DSV41_DECODE_POSTOPS.get()
+    ):
         from sglang.srt.hardware_backend.npu.prefill_mhc_premix_kernel import (
             prefill_mhc_premix,
         )
 
         y = prefill_mhc_premix(x, weights)
+    elif fused_sinkhorn:
+        y = (x.float() * weights.unsqueeze(-1)).sum(1).to(x.dtype)
     else:
         flat.copy_(x.flatten(1))
         weighted = flat.view_as(x)
