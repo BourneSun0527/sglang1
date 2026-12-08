@@ -151,9 +151,7 @@ class _Dsv4PrefillGraphMetadataBase(abc.ABC):
         return state
 
     @classmethod
-    def _allocate_buffers(
-        cls, *, backend, seed, num_tokens, max_reqs=MAX_PREFILL_GRAPH_REQS
-    ):
+    def _allocate_buffers(cls, *, backend, seed, num_tokens, max_reqs=MAX_PREFILL_GRAPH_REQS):
         state = cls()
         state.metadata = seed
         state.num_tokens = num_tokens
@@ -514,10 +512,6 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
     def clear_tail_index_outputs(self) -> None:
         # Recording must bind the new producer outputs, not the warmup's.
         self.topk_by_layer.clear()
-        # Exact-tail metadata shallow-copies the eager object. Replace its
-        # plan cache so recording captures row producers without clearing the
-        # eager cache or reusing tensors allocated by an earlier warmup.
-        self.metadata.dsv41_deepinfer_plans = {}
         self.metadata.c1_topk_indices = None
         self.metadata.c2_topk_indices = None
         self.metadata.dsv41_candidate_blocks = None
@@ -553,9 +547,7 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             else:
                 pos_rows, loc_rows = pos_src.numel(), loc_src.numel()
                 if pos_rows > positions.numel() or loc_rows > locations.numel():
-                    raise RuntimeError(
-                        "DSV4.1 tail compressor exceeded its captured capacity"
-                    )
+                    raise RuntimeError("DSV4.1 tail compressor exceeded its captured capacity")
                 # Replay may compact fewer rows than capture. Clear the
                 # unused positions and mark their slots as non-writable.
                 if pos_rows:

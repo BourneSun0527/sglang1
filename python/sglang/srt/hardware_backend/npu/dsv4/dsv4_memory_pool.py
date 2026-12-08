@@ -30,7 +30,6 @@ from sgl_kernel_npu.operators.mem_cache import (
 )
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
-from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout,
     get_a3_c2_state_bank_count,
@@ -43,13 +42,12 @@ from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
 )
 from sglang.srt.mem_cache.deepseek_v4_compress_state import CompressStatePool
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
-    DSV41_INDEX_PAGE_SIZE,
     ONLINE_C128,
     DeepSeekV4IndexerPool,
     DeepSeekV4SingleKVPool,
     DeepSeekV4TokenToKVPool,
 )
-from sglang.srt.runtime_context import get_disagg, get_memory, get_schedule
+from sglang.srt.runtime_context import get_schedule
 
 logger = logging.getLogger(__name__)
 
@@ -73,10 +71,6 @@ def _store_draft_e8m0_kv(
         tl.store(
             cache_row + VALUES_PER_ROW + g, tl.load(scales + row * SCALES_PER_ROW + g)
         )
-
-
-def use_deepinfer_index_k() -> bool:
-    return is_npu_arch35() and envs.SGLANG_OPT_NPU_DSV41_DEEPINFER_INDEXER.get()
 
 
 class NPUDeepSeekV4SingleKVPool(DeepSeekV4SingleKVPool):
@@ -434,72 +428,8 @@ class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
     :meth:`set_index_k_scale` is not used.
     """
 
-    def __init__(self, *args, kernel_page_size: int, compress_ratio: int = 1, **kwargs):
-        self._combined_index_k = use_deepinfer_index_k()
-        self._blocked_index_k = self._combined_index_k and compress_ratio == 2
+    def __init__(self, *args, kernel_page_size: int, **kwargs):
         super().__init__(*args, kernel_page_size=kernel_page_size, **kwargs)
-
-    def _create_buffer(self):
-        if not self._combined_index_k:
-            return super()._create_buffer()
-        if self.index_head_dim != 128 or self._kernel_page_size not in (64, 128):
-            raise ValueError(
-                "DeepInfer index cache requires head_dim=128 and page_size=64/128"
-            )
-        self.index_k_with_scale_buffer = None
-        kp = self._kernel_page_size
-        num_pages = (self.size + kp + 1) // kp
-        self._combined_storage = []
-        self._blocked_storage = []
-        self.index_k_buffer = []
-        self.index_scale_buffer = []
-        with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
-            for _ in range(self.layer_num):
-                storage = torch.zeros(
-                    (num_pages, kp * 68), dtype=torch.uint8, device=self.device
-                )
-                self._combined_storage.append(storage)
-                self.index_k_buffer.append(
-                    storage[:, : kp * 64].view(num_pages, kp, 1, 64)
-                )
-                self.index_scale_buffer.append(
-                    storage[:, kp * 64 :].view(num_pages, kp, 1, 4)
-                )
-                if self._blocked_index_k:
-                    self._blocked_storage.append(
-                        torch.zeros(
-                            (num_pages * (kp // 64), 64, 1, 68),
-                            dtype=torch.uint8,
-                            device=self.device,
-                        )
-                    )
-
-    def get_index_k_combined_block(self, layer_id: int) -> torch.Tensor:
-        storage = self._combined_storage[layer_id]
-        return storage.view(storage.shape[0], 1, 1, -1)
-
-    def get_index_k_combined(self, layer_id: int) -> torch.Tensor:
-        storage = self._combined_storage[layer_id]
-        return storage.view(storage.shape[0], self._kernel_page_size, 1, 68)
-
-    def get_index_k_blocked(self, layer_id: int) -> torch.Tensor:
-        return self._blocked_storage[layer_id]
-
-    def update_index_k_blocked(self, layer_id: int, loc: torch.Tensor) -> None:
-        from sglang.kernels.ops.kvcache.dsv41_npu_index_cache import (
-            copy_dsv41_index_to_blocked,
-        )
-
-        copy_dsv41_index_to_blocked(
-            self.get_index_k_combined(layer_id), self.get_index_k_blocked(layer_id), loc
-        )
-
-    def indexer_buffer_info(self) -> DSV4IndexerBufferInfo:
-        if self._combined_index_k:
-            raise ValueError(
-                "DeepInfer index cache does not support HiCache host offload"
-            )
-        return super().indexer_buffer_info()
 
     def _npu_index_row_dims(self) -> Tuple[int, int, torch.dtype, torch.dtype]:
         assert self.index_head_dim > 0, self.index_head_dim
@@ -509,20 +439,11 @@ class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
         return layout.indexer_kv_info(self.index_head_dim)
 
     def contiguous_page_row_buffers(self) -> List[torch.Tensor]:
-        if self._combined_index_k:
-            return self._combined_storage + [
-                buf.view(-1, self._kernel_page_size * 68)
-                for buf in self._blocked_storage
-            ]
         if is_npu_arch35():
             return super().contiguous_page_row_buffers()
         return [buf.view(torch.uint8).flatten(1) for buf in self.index_k_buffer]
 
     def set_index_k_scale(self, layer_id, loc, index_k, index_k_scale):
-        if self._combined_index_k:
-            raise ValueError(
-                "DeepInfer index cache is written with prologue storage_mode=1"
-            )
         if is_npu_arch35():
             return super().set_index_k_scale(layer_id, loc, index_k, index_k_scale)
         assert index_k_scale is None, "A3 V4.1 index K is unquantized BF16"
@@ -570,21 +491,6 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         # The shared base sets this only for a draft ring; default it so the
         # SWA sink selection can tell a ring from a paged pool.
         self.swa_req_ring_size = None
-        if use_deepinfer_index_k():
-            memory, disagg = get_memory(), get_disagg()
-            if (
-                memory.enable_hierarchical_cache
-                or disagg.disaggregation_decode_enable_offload_kvcache
-                or (
-                    disagg.disaggregation_mode == "decode"
-                    and disagg.disaggregation_decode_retraction_backup != "none"
-                )
-            ):
-                raise ValueError(
-                    "SGLANG_OPT_NPU_DSV41_DEEPINFER_INDEXER requires device-only KV; "
-                    "disable HiCache/offload and set --disaggregation-decode-retraction-backup "
-                    "none"
-                )
         super().__init__(*args, **kwargs)
 
     def _is_v41_model(self) -> bool:
@@ -627,12 +533,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             f"c{ratio}:{self._npu_layout_tag(self.compressed_kv_layout(ratio))}"
             for ratio in sorted(set(self.compression_ratios) - {0})
         ]
-        layouts = [self._npu_layout_tag(self._window_kv_layout()), *compressed]
-        if use_deepinfer_index_k() and self._is_v41_model():
-            layouts.append(
-                f"index:deepinfer-combined-v1-p{DSV41_INDEX_PAGE_SIZE}+c2-blocked64-v1"
-            )
-        return ",".join(layouts)
+        return ",".join(
+            [self._npu_layout_tag(self._window_kv_layout()), *compressed]
+        )
 
     @property
     def v41_uses_mqsmla(self) -> bool:
@@ -835,7 +738,6 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         force_fp4: bool = False,
         global_page_size: Optional[int] = None,
         index_k_page8: bool = False,
-        compress_ratio: Optional[int] = None,
     ) -> NPUDeepSeekV4IndexerPool:
         assert not index_k_page8, (
             "index_k_page8 is a CUDA/AITER fp4 layout; the NPU pool expresses "
@@ -847,7 +749,8 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 "force_fp4 indexer pools on NPU are the DeepSeek-V4.1 low-ratio "
                 f"pools, but compression_ratios={list(self.compression_ratios)}"
             )
-            # C2 additionally owns the persistent blocked MQA companion.
+            # Ratios 1 and 2 share the same packed-fp4 row shape, told apart
+            # only by ``size``, so the pool needs no ratio-derived state.
             pool = DSV41NPUIndexerPool(
                 size,
                 page_size,
@@ -859,7 +762,6 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 kernel_page_size=page_size,
                 use_fp4_indexer=is_npu_arch35(),
                 global_page_size=global_page_size,
-                compress_ratio=compress_ratio,
             )
             # Same fp4 reference-rounding marker the base sets for `force_fp4`
             # pools; index_k_page8 is CUDA/AITER-only and stays False here.
@@ -921,12 +823,10 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 f"not tile a full page of {slots_per_full_page} slots"
             )
             index_pages_per_full_page = slots_per_full_page // indexer_pool.page_size
-            index_buffers = (
-                indexer_pool.contiguous_page_row_buffers()
-                if getattr(indexer_pool, "_combined_index_k", False)
-                else (*indexer_pool.index_k_buffer, *indexer_pool.index_scale_buffer)
-            )
-            for buf in index_buffers:
+            for buf in (
+                *indexer_pool.index_k_buffer,
+                *indexer_pool.index_scale_buffer,
+            ):
                 if not buf.numel():
                     continue  # A3 BF16 index K has no scale payload to transfer.
                 data_ptrs.append(buf.data_ptr())
@@ -980,19 +880,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
     def get_kv_layer_ids(self) -> List[int]:
         """Global layer id per main PD buffer, in registration order."""
         if self.c4_kv_pool is None:
-            ids = []
-            for ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS:
-                pool = self.index_pools.get(ratio)
-                if pool is None:
-                    continue
-                if not getattr(pool, "_combined_index_k", False):
-                    return []
-                layer_ids = self.sources_by_ratio[ratio]
-                ids.extend(layer_ids)  # compressed attention KV
-                ids.extend(layer_ids)  # native combined index K and scales
-                if pool._blocked_index_k:
-                    ids.extend(layer_ids)
-            return ids
+            return []
         c4_ids = self.sources_by_ratio.get(4, [])
         indexer_pool = self._indexer_pool(4)
         ids: List[int] = []
@@ -1095,34 +983,6 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         item = self.layer_mapping[layer_id]
         return self._indexer_pool(item.compress_ratio).get_index_scale(
             item.compress_layer_id
-        )
-
-    def get_index_k_combined_block(self, layer_id: int) -> torch.Tensor:
-        """Block-wide record consumed by ``indexer_prologue_k_dsl(storage_mode=1)``."""
-        self.wait_layer_transfer(layer_id)
-        item = self.layer_mapping[layer_id]
-        return self._indexer_pool(item.compress_ratio).get_index_k_combined_block(
-            item.compress_layer_id
-        )
-
-    def get_index_k_combined(self, layer_id: int) -> torch.Tensor:
-        self.wait_layer_transfer(layer_id)
-        item = self.layer_mapping[layer_id]
-        return self._indexer_pool(item.compress_ratio).get_index_k_combined(
-            item.compress_layer_id
-        )
-
-    def get_index_k_blocked(self, layer_id: int) -> torch.Tensor:
-        self.wait_layer_transfer(layer_id)
-        item = self.layer_mapping[layer_id]
-        return self._indexer_pool(item.compress_ratio).get_index_k_blocked(
-            item.compress_layer_id
-        )
-
-    def update_index_k_blocked(self, layer_id: int, loc: torch.Tensor) -> None:
-        item = self.layer_mapping[layer_id]
-        self._indexer_pool(item.compress_ratio).update_index_k_blocked(
-            item.compress_layer_id, loc
         )
 
     def get_compress_buffer(
@@ -1413,9 +1273,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         # aicore in the prefill-sized batch. Park invalid rows on the last
         # (sink) row and use index_copy_ so no nonzero is emitted.
         sink = flat.shape[0] - 1
-        safe_slots = torch.where(valid, slots, torch.full_like(slots, sink)).clamp_(
-            0, sink
-        )
+        safe_slots = torch.where(
+            valid, slots, torch.full_like(slots, sink)
+        ).clamp_(0, sink)
         flat.index_copy_(0, safe_slots, compact)
 
     def set_swa_key_buffer_radix_fused_norm_rope(
@@ -1545,7 +1405,8 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             sin_list.append(entry[1])
 
         bufs = [
-            pool.kv_buffer[self._swa_local_layer_id(layer_id)] for layer_id in layer_ids
+            pool.kv_buffer[self._swa_local_layer_id(layer_id)]
+            for layer_id in layer_ids
         ]
         slot_out = getattr(self, "_commit_kv_slot_out", None)
         if (
@@ -1553,7 +1414,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             or slot_out.shape[1] < rows
             or slot_out.device != stacked.device
         ):
-            slot_out = torch.empty((3, rows), dtype=torch.int32, device=stacked.device)
+            slot_out = torch.empty(
+                (3, rows), dtype=torch.int32, device=stacked.device
+            )
             self._commit_kv_slot_out = slot_out
 
         if envs.SGLANG_NPU_DSV41_FUSED_COMMIT_KV_QUANT.get():
@@ -1600,7 +1463,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             rows,
         )
         for i, buf in enumerate(bufs):
-            self._write_arch35_packed_kv(buf=buf, loc=slot_out[i], cache=scratch[i])
+            self._write_arch35_packed_kv(
+                buf=buf, loc=slot_out[i], cache=scratch[i]
+            )
         return decide(True, f"3-stage V4_FP8 ring, rows={rows}")
 
     def set_compress_buffer(

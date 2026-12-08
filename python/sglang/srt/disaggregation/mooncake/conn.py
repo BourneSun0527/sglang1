@@ -46,7 +46,6 @@ from sglang.srt.disaggregation.common.utils import (
     bind_thread_to_device,
     build_dcp_token_transfer_plan,
     group_concurrent_contiguous,
-    kv_layout_mismatch,
     pack_int_lists,
     run_on_device,
     unpack_int_lists,
@@ -217,7 +216,6 @@ class KVArgsRegisterInfo:
     # Decode with a radix cache reuses draft KV beyond the sliding window;
     # a decode that does not say otherwise gets every draft page.
     dst_needs_full_draft_kv: bool = True
-    dst_kv_layout: Optional[str] = None
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
@@ -277,9 +275,6 @@ class KVArgsRegisterInfo:
                 else None
             ),
             dst_needs_full_draft_kv=len(msg) <= 23 or msg[23] != b"0",
-            dst_kv_layout=msg[24].decode("ascii")
-            if len(msg) > 24 and msg[24]
-            else None,
             # Note: always put the staging field at the final
             staging=StagingRegisterInfo.from_zmq_fields(msg, 15, slot_ids_index=19),
         )
@@ -1150,22 +1145,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         Checked for MLA pools, pools that publish KV layer ids, and plain MHA
         pools at the same attn TP size; not for TP-sliced MHA.
         """
-        local_layout = getattr(self.kv_args, "kv_layout", None)
-        remote_layout = getattr(info, "dst_kv_layout", None)
-        if kv_layout_mismatch(local_layout, remote_layout):
-            return (
-                f"PD KV layout mismatch: prefill={local_layout!r}, "
-                f"decode={remote_layout!r}; use matching index-cache layouts "
-                "and SGLANG_OPT_NPU_DSV41_DEEPINFER_INDEXER settings."
-            )
-        if getattr(info, "requires_dcp_relayout", False) and "index:deepinfer-" in (
-            local_layout or ""
-        ):
-            return (
-                "PD DeepInfer index caches require matching DCP layouts; "
-                "combined and blocked page records cannot be repartitioned "
-                "with token-row DCP relayout."
-            )
         if (
             not self.kv_args.kv_item_lens
             or not info.dst_kv_item_lens
@@ -3946,7 +3925,55 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 mooncake_session_id = waiting_req_bytes[3].decode("ascii")
                 if room == "None":
                     decode_kv_args = KVArgsRegisterInfo.from_zmq(waiting_req_bytes)
-                    self._on_register(decode_kv_args)
+                    decode_kv_args.requires_dcp_relayout = self.requires_dcp_relayout(
+                        decode_kv_args.dst_dcp_size,
+                        decode_kv_args.dst_dcp_rank,
+                    )
+                    if decode_kv_args.requires_dcp_relayout:
+                        num_entries = len(self.kv_args.kv_item_lens)
+                        num_draft = self.kv_args.num_draft_entries
+                        dst_item_lens = decode_kv_args.dst_kv_item_lens
+                        if dst_item_lens:
+                            if (
+                                self.kv_args.kv_layer_ids
+                                or decode_kv_args.dst_kv_layer_ids
+                            ):
+                                dst_indices = resolve_dcp_dst_entry_indices(
+                                    self.kv_args.kv_layer_ids,
+                                    decode_kv_args.dst_kv_layer_ids,
+                                    num_entries,
+                                    len(dst_item_lens),
+                                )
+                                dst_item_lens = [dst_item_lens[j] for j in dst_indices]
+                            else:
+                                _, dst_item_lens, _ = self.get_mla_kv_ptrs_with_pp(
+                                    self.kv_args.kv_item_lens, dst_item_lens
+                                )
+                        else:
+                            dst_item_lens = [decode_kv_args.dst_kv_item_len] * (
+                                num_entries - num_draft
+                            ) + [None] * num_draft
+                        decode_kv_args.dcp_token_item_lens = self.prepare_dcp_token_item_lens(
+                            dst_item_lens,
+                            decode_kv_args.dst_dcp_size,
+                            draft_rows_collapsed=decode_kv_args.dst_draft_rows_dcp_collapsed,
+                        )
+                        self._init_dcp_pack_buffers_once(
+                            decode_kv_args.dst_dcp_size, include_draft=True
+                        )
+                    layout_mismatch = self._publish_peer_registration(
+                        mooncake_session_id, decode_kv_args
+                    )
+                    if layout_mismatch is not None:
+                        logger.error(
+                            "Rejecting transfers to decode session %s: %s",
+                            mooncake_session_id,
+                            layout_mismatch,
+                        )
+                    else:
+                        logger.debug(
+                            f"Register KVArgs from {mooncake_session_id} successfully"
+                        )
                     continue
                 else:
                     required_dst_info_num = int(waiting_req_bytes[7].decode("ascii"))
@@ -4155,56 +4182,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ):
             self._run_one_probe_pass()
 
-    def _on_register(self, decode_kv_args: KVArgsRegisterInfo) -> None:
-        mooncake_session_id = decode_kv_args.mooncake_session_id
-        decode_kv_args.requires_dcp_relayout = self.requires_dcp_relayout(
-            decode_kv_args.dst_dcp_size,
-            decode_kv_args.dst_dcp_rank,
-        )
-        if (
-            decode_kv_args.requires_dcp_relayout
-            and self._kv_layout_mismatch(decode_kv_args) is None
-        ):
-            num_entries = len(self.kv_args.kv_item_lens)
-            num_draft = self.kv_args.num_draft_entries
-            dst_item_lens = decode_kv_args.dst_kv_item_lens
-            if dst_item_lens:
-                if self.kv_args.kv_layer_ids or decode_kv_args.dst_kv_layer_ids:
-                    dst_indices = resolve_dcp_dst_entry_indices(
-                        self.kv_args.kv_layer_ids,
-                        decode_kv_args.dst_kv_layer_ids,
-                        num_entries,
-                        len(dst_item_lens),
-                    )
-                    dst_item_lens = [dst_item_lens[j] for j in dst_indices]
-                else:
-                    _, dst_item_lens, _ = self.get_mla_kv_ptrs_with_pp(
-                        self.kv_args.kv_item_lens, dst_item_lens
-                    )
-            else:
-                dst_item_lens = [decode_kv_args.dst_kv_item_len] * (
-                    num_entries - num_draft
-                ) + [None] * num_draft
-            decode_kv_args.dcp_token_item_lens = self.prepare_dcp_token_item_lens(
-                dst_item_lens,
-                decode_kv_args.dst_dcp_size,
-                draft_rows_collapsed=decode_kv_args.dst_draft_rows_dcp_collapsed,
-            )
-            self._init_dcp_pack_buffers_once(
-                decode_kv_args.dst_dcp_size, include_draft=True
-            )
-        layout_mismatch = self._publish_peer_registration(
-            mooncake_session_id, decode_kv_args
-        )
-        if layout_mismatch is not None:
-            logger.error(
-                "Rejecting transfers to decode session %s: %s",
-                mooncake_session_id,
-                layout_mismatch,
-            )
-        else:
-            logger.debug(f"Register KVArgs from {mooncake_session_id} successfully")
-
     def build_receiver_registration_message(self) -> List[bytes]:
         session_id = self.get_session_id()
         packed_kv_data_ptrs = b"".join(
@@ -4245,7 +4222,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             for layer_id in (staging_slots.get("slot_layer_ids") or [])
         )
 
-        frames = [
+        return [
             "None".encode("ascii"),
             self.local_ip.encode("ascii"),
             str(self.rank_port).encode("ascii"),
@@ -4281,11 +4258,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             str(self.kv_args.num_draft_entries).encode("ascii"),
             b"1" if self.decode_enable_radix_cache else b"0",
         ]
-
-        layout = getattr(self.kv_args, "kv_layout", None)
-        if layout is not None:
-            frames.append(layout.encode("ascii"))
-        return frames
 
     def build_receiver_metadata_message(
         self,

@@ -158,30 +158,6 @@ class DeepseekV41Compressor(nn.Module):
                 self.wgate = nn.Linear(
                     hidden_size, head_dim, bias=False, dtype=torch.bfloat16
                 )
-        self.register_buffer("npu_c2_projection_weight", None, persistent=False)
-
-    def prepare_npu_c2_projection(self) -> None:
-        """Pack supported A5 weights after checkpoint loading, before capture."""
-        if self.compress_ratio != 2 or self.use_fused_gate:
-            return
-        if (
-            self.wkv.weight.shape != (512, 5120)
-            or self.wkv.weight.dtype != torch.bfloat16
-            or self.wgate.weight.dtype != torch.bfloat16
-        ):
-            return
-        from sglang.kernels.ops.attention.dsv4.ascend_deepinfer import load_deep_gemm
-        from sglang.srt.hardware_backend.npu.dsv4.c2_projection import (
-            pack_c2_projection_weight,
-        )
-        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-
-        if not is_npu_arch35():
-            return
-        load_deep_gemm()
-        self.npu_c2_projection_weight = pack_c2_projection_weight(
-            self.wkv.weight, self.wgate.weight, self.npu_c2_projection_weight
-        )
 
     def project(self, x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         if self.compress_ratio == 1:

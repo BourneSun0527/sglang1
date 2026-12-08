@@ -14,12 +14,6 @@ from sglang.srt.observability.trace import (
 )
 
 
-def kv_layout_mismatch(local: Optional[str], remote: Optional[str]) -> bool:
-    """New index encodings require an explicit matching peer declaration."""
-    strict = any("index:deepinfer-" in (layout or "") for layout in (local, remote))
-    return local != remote and (strict or (local is not None and remote is not None))
-
-
 @dataclasses.dataclass
 class TransferKVChunk:
     """Work unit for KV cache transfer from prefill to decode."""

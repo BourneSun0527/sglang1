@@ -15,68 +15,12 @@ from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import (
     CUDA_ONLY,
     CapabilityRequirement,
-    DeviceType,
     KernelBackend,
     KernelSpec,
 )
 
 if TYPE_CHECKING:
     import torch
-
-for _name, _target, _backend in (
-    ("prepare_ascend_mqa_rows", "ascend_mqa:prepare_mqa_rows", KernelBackend.TRITON),
-    ("ascend_mqa_topk", "ascend_mqa:mqa_topk", KernelBackend.TORCH_NPU),
-    (
-        "prepare_ascend_mqa_schedule",
-        "ascend_mqa:prepare_dense_mqa_schedule",
-        KernelBackend.DEEPGEMM,
-    ),
-    (
-        "prepare_ascend_mqa_inputs",
-        "ascend_mqa_prepare:prepare_mqa_inputs",
-        KernelBackend.TRITON,
-    ),
-    (
-        "ascend_mqa_candidate_lengths",
-        "ascend_mqa:candidate_lengths",
-        KernelBackend.TRITON,
-    ),
-    (
-        "ascend_mqa_restore_candidates",
-        "ascend_mqa:restore_candidate_indices",
-        KernelBackend.TRITON,
-    ),
-    (
-        "compress_c2_projected",
-        "ascend_c2_compressor:compress_c2_projected",
-        KernelBackend.TRITON,
-    ),
-):
-    register_kernel(
-        KernelSpec(
-            op=f"attention.{_name}",
-            backend=_backend,
-            target=f"sglang.kernels.ops.attention.dsv4.{_target}",
-            capabilities=frozenset({CapabilityRequirement.NPU}),
-        )
-    )
-del _name, _target, _backend
-
-for _name, _target in (
-    ("compress_c2_projected", "ascend_c2_compressor:compress_c2_projected"),
-    ("prepare_ascend_mqa_inputs", "ascend_mqa_prepare:prepare_mqa_inputs"),
-    ("ascend_mqa_candidate_lengths", "ascend_mqa:candidate_lengths"),
-    ("ascend_mqa_restore_candidates", "ascend_mqa:restore_candidate_indices"),
-):
-    register_kernel(
-        KernelSpec(
-            op=f"attention.{_name}",
-            backend=KernelBackend.TORCH,
-            target=f"sglang.kernels.ops.attention.dsv4.{_target}",
-            capabilities=frozenset({CapabilityRequirement(device=DeviceType.CPU)}),
-        )
-    )
-del _name, _target
 
 # (module, public_fn) migrated from layers/attention/triton_ops + model_executor.
 _TRITON_KERNELS = [

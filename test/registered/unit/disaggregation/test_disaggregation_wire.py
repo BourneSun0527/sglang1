@@ -3023,50 +3023,6 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
 
         self.assertEqual(info.num_draft_entries, 0)
 
-    def test_index_layout_survives_registration_and_legacy_frames(self):
-        manager = self._manager(2)
-        manager.kv_args.kv_layout = (
-            "v41_fp8,c2:v41_fp4,index:deepinfer-combined-v1+c2-blocked64-v1"
-        )
-        frames = manager.build_receiver_registration_message()
-        info = KVArgsRegisterInfo.from_zmq(frames)
-        self.assertEqual(info.dst_kv_layout, manager.kv_args.kv_layout)
-        self.assertTrue(KVArgsRegisterInfo.from_zmq(frames[:-1]).dst_kv_layout is None)
-        mismatch = MooncakeKVManager._kv_layout_mismatch(
-            manager, SimpleNamespace(dst_kv_layout=None)
-        )
-        self.assertIn("layout mismatch", mismatch)
-
-    def test_blocked_index_dcp_relayout_is_rejected_before_packing(self):
-        manager = self._manager(0)
-        layout = "index:deepinfer-combined-v1-p64+c2-blocked64-v1"
-        manager.kv_args.kv_layout = layout
-        manager.requires_dcp_relayout = lambda *_: True
-        manager.prepare_dcp_token_item_lens = Mock(
-            side_effect=AssertionError(
-                "opaque index pages must not enter token packing"
-            )
-        )
-        verdicts = []
-
-        def publish(_session, info):
-            verdict = manager._kv_layout_mismatch(info)
-            verdicts.append(verdict)
-            return verdict
-
-        manager._publish_peer_registration = publish
-        info = SimpleNamespace(
-            mooncake_session_id="session",
-            dst_dcp_size=2,
-            dst_dcp_rank=1,
-            dst_kv_layout=layout,
-        )
-        manager._on_register(info)
-        self.assertIn("matching DCP layouts", verdicts[0])
-        info.requires_dcp_relayout = False
-        manager.kv_args.kv_item_lens = []
-        self.assertIsNone(manager._kv_layout_mismatch(info))
-
 
 class TestHiSparseStagedSpecRelay(CustomTestCase):
     def test_builds_lightweight_eagle_relay_handle(self):
