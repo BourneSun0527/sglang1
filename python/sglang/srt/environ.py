@@ -2240,9 +2240,16 @@ class Envs:
     SGLANG_DSV4_FP8_HCA_PERSIST_MIN_ROWS = EnvInt(15)
 
     SGLANG_OPT_ENGRAM_EXTEND_HASH = EnvBool(False)
+    # In-repo triton hash kernels on Ascend (A5): decode/verify/extend in one
+    # launch, decode also commits history in the same kernel. Validated
+    # bit-identical against the torch chain on A5 (42.5 us/step wall at T=32 vs
+    # 130 us eager torch). Takes precedence over the vendor tile hash below;
+    # set false to fall back to it, or to the torch chain with both off.
+    SGLANG_NPU_ENGRAM_HASH_TRITON = EnvBool(True)
     # Vendor tile_kernels engram_hash on NPU: the xor/fold/mod chain in one
-    # kernel. Registered int32 hash params gate it; set false to keep the
-    # reference torch chain.
+    # kernel. Registered int32 hash params gate it; only reached when
+    # SGLANG_NPU_ENGRAM_HASH_TRITON is off (its measured A5 wall time, 64 us at
+    # T=32, loses to the triton kernel).
     SGLANG_NPU_ENGRAM_HASH_TILELANG = EnvBool(True)
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
