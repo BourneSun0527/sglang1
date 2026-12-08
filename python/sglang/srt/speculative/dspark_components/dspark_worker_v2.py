@@ -472,7 +472,19 @@ class DSparkWorkerV2(BaseSpecWorker):
             create_device_event(self.device)
             if envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get()
             and self._verify_planner.mode_value == "static"
-            and not get_parallel().attn_dp_enabled
+            # Upstream excludes attn-dp together with the runner-side gates (see
+            # the runner's blocker note). The staged sources -- batch.seq_lens,
+            # req_pool_indices, the verify window's cache locs and positions --
+            # are dp-local scheduler output recorded after alloc_verify_window,
+            # and every DP rank stages its own side-stream copies, so the event
+            # is safe to record under dp attention; the DSV4.1 box recipe
+            # requires dp attention, and keeping the exclusion would leave the
+            # runner-side staging object constructed but never driven. NPU-only
+            # lift; CUDA keeps the upstream exclusion.
+            and (
+                torch.device(self.device).type == "npu"
+                or not get_parallel().attn_dp_enabled
+            )
             and torch.device(self.device).type in ("cuda", "npu")
             else None
         )
