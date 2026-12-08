@@ -1332,6 +1332,11 @@ class Envs:
     # row and a full 32-core Ascend 950; layers that own an indexer keep the
     # two-step path.
     SGLANG_NPU_V41F_QKV_LORA = EnvBool(True)
+    # Route the DSpark draft attention through the same DeepGEMM fused kernels
+    # the V4.1 target uses (v41f_qkv_lora + v41f_wv_o_proj). The draft keeps its
+    # checkpoint FP8 wo_a instead of dequantizing it to BF16, so this changes the
+    # draft's numerics and needs accuracy validation before it is turned on.
+    SGLANG_NPU_DSPARK_FUSED_V41F = EnvBool(False)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     # Largest prefill chunk whose Engram gate may use the fused tile kernel; the
     # kernel was validated on decode/verify shapes and tiles rows, so a prefill
