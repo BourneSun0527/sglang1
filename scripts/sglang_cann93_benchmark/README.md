@@ -17,6 +17,36 @@ Encoder replay 默认关闭。给 `benchmark.py` 或 `run_sweep.sh single/prefil
 
 ## 2. 运行示例
 
+### 可选：构建小批 Decode 的 MegaMoE 权重流水优化
+
+`run_sweep.sh prepare` 可通过 `DEEPGEMM_GIT_SHA` 选用指定的 DeepGEMM-Ascend 提交。下面的命令在单独的工作目录构建候选版本。需要在已配置 CANN 9.3、PyTorch/torch_npu 和仓库构建依赖的环境中执行，其中 `tree-sitter` 和 `tree-sitter-cpp` 用于生成 Python 类型存根。
+
+```bash
+export WORK_DIR="$PWD/.work-cann930-megamoe-ll"
+export DG_JIT_CACHE_DIR="$WORK_DIR/deepgemm-jit"
+export DEEPGEMM_GIT_REMOTE=https://github.com/AkiYangDev/DeepGEMM-Ascend.git
+export DEEPGEMM_GIT_SHA=b451ee4c79493f3f118cad36be9c99ea667162b7
+
+bash run_sweep.sh prepare
+source run_sweep.sh env
+
+git -C "$WORK_DIR/deepgemm" rev-parse HEAD
+python3 - <<'PY'
+import os
+from pathlib import Path
+import deep_gemm
+
+checkout = Path(os.environ["WORK_DIR"], "deepgemm").resolve()
+extension = Path(deep_gemm._C.__file__).resolve()
+assert extension.is_relative_to(checkout), extension
+print(extension)
+PY
+```
+
+在这个 shell 里启动使用 DeepGEMM fused MegaMoE 的 Decode worker。内核根据每个 rank 的实际输入行数选择实现。低延迟路径且每 rank 至多 32 行时启用交错搬运，例如 DSpark 校验宽度为 4 时，8 条请求对应 32 行。代码来源见 [DeepGEMM-Ascend 候选提交](https://github.com/AkiYangDev/DeepGEMM-Ascend/commit/b451ee4c79493f3f118cad36be9c99ea667162b7)。
+
+`DEEPGEMM_GIT_SHA` 只在 `prepare` 时使用。切换版本时使用独立的 `WORK_DIR`，这样源码、原生扩展和 JIT 缓存都能随版本一起定位。默认构建仍使用仓库锁定的 DeepGEMM-Ascend 版本。
+
 ### 方式一：直接运行原生 `sglang.benchmark.offline_throughput`（steady-prefill）
 ```bash
 source run_sweep.sh env

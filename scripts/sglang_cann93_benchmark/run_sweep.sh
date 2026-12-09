@@ -148,8 +148,20 @@ PY
 
 prepare_cann93() {
     set -eo pipefail
+    local deepgemm_sha="${DEEPGEMM_GIT_SHA:-fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7}"
+    local deepgemm_dir="$WORK_DIR/deepgemm"
+    if [[ -n "${DEEPGEMM_GIT_SHA:-}" ]]; then
+        if [[ ! "$deepgemm_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "[run_sweep] ERROR: DEEPGEMM_GIT_SHA must be a full lowercase commit SHA." >&2
+            return 1
+        fi
+        if [[ -e "$deepgemm_dir" ]] &&
+           [[ "$(git -C "$deepgemm_dir" rev-parse --verify HEAD 2>/dev/null)" != "$deepgemm_sha" ]]; then
+            echo "[run_sweep] ERROR: $deepgemm_dir is on a different revision. Use a separate WORK_DIR for $deepgemm_sha." >&2
+            return 1
+        fi
+    fi
     setup_cann93_env
-    local deepgemm_sha="fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7"
     local adapter_sha="2012994ad904ea234716168de9448950e4f8fedebebf05e3bc3b70479abc97e6"
     mkdir -p "$WORK_DIR"
     local archive="${CANN93_ADAPTER_TGZ:-$WORK_DIR/cann93-v41-arch35-adapter.tgz}"
@@ -163,16 +175,19 @@ prepare_cann93() {
         git -C "$repo" worktree add --detach "$WORK_DIR/sglang" "$(git -C "$repo" rev-parse HEAD)"
         [[ -f "$SCRIPT_DIR/cann93-mhc.patch" ]] && git -C "$WORK_DIR/sglang" apply "$SCRIPT_DIR/cann93-mhc.patch"
     fi
-    if [[ ! -e "$WORK_DIR/deepgemm" ]]; then
-        mkdir -p "$WORK_DIR/deepgemm" && git -C "$WORK_DIR/deepgemm" init -q
-        git -C "$WORK_DIR/deepgemm" fetch --depth=1 "${DEEPGEMM_GIT_REMOTE:-https://github.com/deepseek-ai/DeepGEMM-Ascend.git}" "$deepgemm_sha"
-        git -C "$WORK_DIR/deepgemm" checkout -q --detach FETCH_HEAD
-        [[ -f "$SCRIPT_DIR/late-weight-dense.patch" ]] && git -C "$WORK_DIR/deepgemm" apply "$SCRIPT_DIR/late-weight-dense.patch"
+    if [[ ! -e "$deepgemm_dir" ]]; then
+        mkdir -p "$deepgemm_dir"
+        git -C "$deepgemm_dir" init -q
+        git -C "$deepgemm_dir" fetch --depth=1 "${DEEPGEMM_GIT_REMOTE:-https://github.com/deepseek-ai/DeepGEMM-Ascend.git}" "$deepgemm_sha"
+        git -C "$deepgemm_dir" checkout -q --detach FETCH_HEAD
+        if [[ -f "$SCRIPT_DIR/late-weight-dense.patch" ]]; then
+            git -C "$deepgemm_dir" apply "$SCRIPT_DIR/late-weight-dense.patch"
+        fi
     fi
     if [[ ! -d "$WORK_DIR/adapter" ]]; then
         mkdir -p "$WORK_DIR/adapter" && tar -xzf "$archive" -C "$WORK_DIR/adapter"
     fi
-    (cd "$WORK_DIR/deepgemm" && git submodule update --init --recursive &&
+    (cd "$deepgemm_dir" && git submodule update --init --recursive &&
         env -u CPLUS_INCLUDE_PATH CC="${CC_HOST:-gcc-13}" CXX="${CXX_HOST:-g++-13}" MAX_JOBS="${MAX_JOBS:-4}" bash develop.sh)
 }
 
