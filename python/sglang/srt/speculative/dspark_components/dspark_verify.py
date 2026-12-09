@@ -74,6 +74,14 @@ logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
 
+
+def _is_stream_capturing() -> bool:
+    # transfer_to_npu does not redirect this query (it is absent from
+    # apis_config.json), so torch.cuda would answer for the absent CUDA stream.
+    if _is_npu:
+        return torch.npu.is_current_stream_capturing()
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
 # Draft proposal probs feeding rejection sampling; the data layer is the
 # in-kernel NaN-q guard in reject_sampling.py, so this is signal-only.
 _VERIFY_DRAFT_PROBS = Invariant("dspark.verify.draft_probs", Bucket.GUARD, NotNaN())
@@ -686,6 +694,22 @@ class DsparkVerifyEpilogue:
         self._static_step_state: Optional[tuple[int, bool]] = None
         # Set when a captured static epilogue recorded the engram history commit.
         self.folds_engram_commit = False
+        # A captured static epilogue also computes the accepted tokens' logprobs /
+        # top-logprobs, so the eager log_softmax + gather + topk after the verify
+        # replay leaves the host path. The verify graph is captured at startup,
+        # before any request has told us its top-k, so this k is fixed here by
+        # env and every capture records it; a step asking for a different k (or a
+        # non-greedy / logit-adjusted / watermarked batch) stays eager.
+        _logprob_capture_k = envs.SGLANG_NPU_DSV41_VERIFY_LOGPROB_GRAPH.get()
+        self._logprob_top_k: Optional[int] = (
+            _logprob_capture_k if _logprob_capture_k >= 0 else None
+        )
+        self._logprob_buf: Optional[torch.Tensor] = None
+        self._logprob_top_bufs: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._captured_logprob_k: dict[int, int] = {}
+        # The capture's intermediate tensors: their addresses live in the graph's
+        # private pool, and the captured copy reads them on every replay.
+        self._logprob_scratch: Optional[tuple[torch.Tensor, ...]] = None
         # Per captured static batch size; the sampling-accept region's replays read them.
         self.static_io: dict[int, StaticVerifyIO] = {}
 
@@ -755,9 +779,7 @@ class DsparkVerifyEpilogue:
             out_cache_loc=forward_batch.out_cache_loc,
             positions=forward_batch.positions,
         )
-        capturing = (
-            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-        )
+        capturing = _is_stream_capturing()
         if capturing:
             self.static_io[bs] = io
         committed_engram = self.run_static(
@@ -765,6 +787,17 @@ class DsparkVerifyEpilogue:
         )
         if committed_engram and capturing:
             self.folds_engram_commit = True
+        if capturing and self._logprob_top_k is not None:
+            # The logprob math was recorded after the accept in run_static; its
+            # outputs are what the eager path would have produced this step.
+            if bs not in self._captured_logprob_k:
+                logger.warning(
+                    "DSpark verify graph: accepted-token logprobs folded (bs=%d, "
+                    "top_k=%d).",
+                    bs,
+                    self._logprob_top_k,
+                )
+            self._captured_logprob_k[bs] = self._logprob_top_k
 
     def run_static(
         self, io: StaticVerifyIO, *, accept, gate: torch.Tensor, kv_projected=False
@@ -775,6 +808,11 @@ class DsparkVerifyEpilogue:
         verify_lens = self.verify_lens_buf[:bs]
         folds = self.folds_static_commit
         gated_commit_lens = accept(io, verify_lens=verify_lens, gate=gate, gated=folds)
+        if self._logprob_top_k is not None:
+            # Same device math as compute_spec_logprobs' chain layout: all-greedy,
+            # no temperature, one top-k. The accept above left this step's tokens
+            # in out_tokens_buf, which this reads.
+            self._compute_logprobs(io.logits, bs)
         # Both accept branches leave the ungated commit lengths in commit_lens_buf.
         committed_engram = self._commit_engram_history(
             io.candidates,
@@ -898,6 +936,59 @@ class DsparkVerifyEpilogue:
             gated_commit_lens_out=self.gated_commit_lens_buf if gated else None,
         )
         return self.gated_commit_lens_buf[:bs] if gated else None
+
+    def _ensure_logprob_buffers(self, top_k: int, dtype: torch.dtype, device) -> None:
+        if self._logprob_buf is None:
+            self._logprob_buf = torch.empty(
+                (self.max_bs, self.stride), dtype=dtype, device=device
+            )
+        if top_k > 0 and top_k not in self._logprob_top_bufs:
+            rows = self.max_bs * self.stride
+            self._logprob_top_bufs[top_k] = (
+                torch.empty((rows, top_k), dtype=dtype, device=device),
+                torch.empty((rows, top_k), dtype=torch.int64, device=device),
+            )
+
+    def _compute_logprobs(self, logits: torch.Tensor, bs: int) -> None:
+        self._ensure_logprob_buffers(self._logprob_top_k, logits.dtype, logits.device)
+        logprobs = torch.nn.functional.log_softmax(logits, dim=-1)
+        logprobs.clamp_(min=torch.finfo(logprobs.dtype).min)
+        tokens = self.out_tokens_buf[:bs].reshape(-1).long()
+        self._logprob_buf[:bs].copy_(
+            logprobs.gather(1, tokens.view(-1, 1)).view(bs, self.stride)
+        )
+        top_k = self._logprob_top_k
+        if top_k <= 0:
+            return
+        if _is_npu and top_k == 5:
+            # Same selection as compute_spec_logprobs for an all-greedy NPU batch.
+            from sglang.kernels.ops.sampling.topk import radix_topk
+
+            val, idx = radix_topk(logprobs, top_k)
+        else:
+            val, idx = torch.topk(logprobs, top_k)
+        val_buf, idx_buf = self._logprob_top_bufs[top_k]
+        rows = bs * self.stride
+        val_buf[:rows].copy_(val)
+        idx_buf[:rows].copy_(idx)
+        if self._logprob_scratch is None and _is_stream_capturing():
+            self._logprob_scratch = (logprobs, val, idx)
+
+    def publish_logprobs(
+        self, logits_output: LogitsProcessorOutput, bs: int, top_k: int
+    ) -> bool:
+        """Point ``logits_output`` at the captured logprob buffers when this
+        batch size's static graph recorded them for ``top_k``."""
+        captured_k = self._captured_logprob_k.get(bs)
+        if captured_k is None or captured_k != top_k or self._logprob_buf is None:
+            return False
+        logits_output.next_token_logprobs = self._logprob_buf[:bs]
+        if captured_k > 0:
+            val_buf, idx_buf = self._logprob_top_bufs[captured_k]
+            rows = bs * self.stride
+            logits_output.next_token_top_logprobs_val = val_buf[:rows]
+            logits_output.next_token_top_logprobs_idx = idx_buf[:rows]
+        return True
 
     def _sim_bonus_args(self, logits, bs: int) -> dict:
         return dict(

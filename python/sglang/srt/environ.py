@@ -1346,6 +1346,14 @@ class Envs:
     # beside the draft graph. The in-graph fork
     # (SGLANG_NPU_DSV41_VERIFY_METADATA_MULTI_STREAM) is unused under this flag.
     SGLANG_NPU_DSV41_VERIFY_METADATA_OUT_OF_GRAPH = EnvBool(False)
+    # A5 V4.1 DSpark static verify: fold the accepted tokens' log_softmax +
+    # gather + top-k into the captured verify graph, so the eager
+    # compute_spec_logprobs pass leaves the host path. The verify graph is
+    # captured at startup, before any request has told us its top-k, so the
+    # tail is captured once for this k; a step asking for a different k (or a
+    # non-greedy / logit-adjusted / watermarked batch) stays on the eager path.
+    # Set to a negative value to keep the tail completely out of the graph.
+    SGLANG_NPU_DSV41_VERIFY_LOGPROB_GRAPH = EnvInt(5)
     # Largest prefill chunk whose Engram gate may use the fused tile kernel; the
     # kernel was validated on decode/verify shapes and tiles rows, so a prefill
     # chunk up to this many tokens runs it too. Larger chunks keep the unfused

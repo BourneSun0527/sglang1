@@ -185,6 +185,9 @@ class DSparkWorkerV2(BaseSpecWorker):
     _prepare_inputs_once = False
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
+    _logprob_fold_logged = False
+    _logprob_fold_skip_logged = False
+    _logprob_publish_miss_logged = False
     _verify_inputs_ready = None
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
@@ -1266,6 +1269,58 @@ class DSparkWorkerV2(BaseSpecWorker):
                         else simulate_bonus_sampling_info.temperatures[:bs]
                     ),
                 )
+        # The static verify epilogue can compute the accepted tokens' logprobs
+        # inside the verify graph, but that graph is captured at startup with a
+        # fixed top-k (SGLANG_NPU_DSV41_VERIFY_LOGPROB_GRAPH), before this batch
+        # exists. This check only decides whether this step may consume the
+        # captured buffers: the chain layout, an all-greedy unadjusted batch, no
+        # watermark, the captured top-k for every request and no token-id
+        # logprobs match compute_spec_logprobs' fast path; anything else stays
+        # eager. It must not require the draft proposal to fold.
+        logprob_top_k = None
+        if (
+            not run_compact
+            and batch.return_logprob
+            and batch.sampling_info is not None
+            and batch.sampling_info.is_all_greedy
+            and verify_logits_adjustments_are_noop(
+                sampling_info, has_grammar=batch.has_grammar
+            )
+            and getattr(self.target_worker.model_runner, "watermark", None) is None
+            and not any(x is not None for x in (batch.token_ids_logprobs or ()))
+        ):
+            nums = batch.top_logprobs_nums or ()
+            if not nums or all(x == nums[0] for x in nums):
+                logprob_top_k = int(nums[0]) if nums else 0
+        if (
+            batch.return_logprob
+            and logprob_top_k is None
+            and not self._logprob_fold_skip_logged
+        ):
+            self._logprob_fold_skip_logged = True
+            nums = batch.top_logprobs_nums or ()
+            logger.warning(
+                "DSpark verify logprob fold skipped: fold_eligible=%s run_compact=%s "
+                "sampling_info=%s all_greedy=%s adjust_noop=%s watermark=%s "
+                "token_ids=%s nums=%s",
+                fold_eligible,
+                run_compact,
+                batch.sampling_info is not None,
+                None
+                if batch.sampling_info is None
+                else batch.sampling_info.is_all_greedy,
+                verify_logits_adjustments_are_noop(
+                    sampling_info, has_grammar=batch.has_grammar
+                ),
+                getattr(self.target_worker.model_runner, "watermark", None),
+                any(x is not None for x in (batch.token_ids_logprobs or ())),
+                nums,
+            )
+        elif logprob_top_k is not None and not self._logprob_fold_logged:
+            self._logprob_fold_logged = True
+            logger.warning(
+                "DSpark verify logprob fold armed: top_k=%d bs=%d.", logprob_top_k, bs
+            )
         with self._observers.segment(InfoSegment.TARGET_VERIFY):
             if run_compact:
                 target_verify, hidden_strided = self._verify_executor.run_compact(
@@ -1374,12 +1429,35 @@ class DSparkWorkerV2(BaseSpecWorker):
                 draft_tokens=draft_tokens,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             )
+        logprobs_folded = False
+        if (
+            logprob_top_k is not None
+            and can_run_cuda_graph
+            and not run_compact
+            and self._verify_epilogue is not None
+        ):
+            # The static epilogue wrote these buffers during the verify replay; its
+            # greedy accept is the same one the eager path would take for this
+            # all-greedy batch, whether or not the proposal itself folded.
+            logprobs_folded = self._verify_epilogue.publish_logprobs(
+                logits_output, bs, logprob_top_k
+            )
+            if not logprobs_folded and not self._logprob_publish_miss_logged:
+                self._logprob_publish_miss_logged = True
+                logger.warning(
+                    "DSpark verify logprob fold did not publish: bs=%d top_k=%d "
+                    "captured=%s.",
+                    bs,
+                    logprob_top_k,
+                    self._verify_epilogue._captured_logprob_k,
+                )
         verify.commit(
             batch,
             logits_output=logits_output,
             accept=VerifyAccept(
                 tokens=accept.out_tokens, accept_lens=accept.commit_lens
             ),
+            logprobs_folded=logprobs_folded,
         )
         if proposal.acceptance_features is not None and self._simulate_acc_len <= 0:
             self._observe_acceptance(
