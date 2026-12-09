@@ -628,7 +628,20 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # plans (sync-free begin_forward that recomputes plan inputs on the
         # host every replay), and capturing one freezes the capture-time
         # plan — drafts go stale and accept length collapses to ~1.
-        enable_metadata_glue = envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH.get()
+        # The Draft metadata graph can add a device-side handoff before the
+        # model graph. The eager prep path still uses the same fused kernels.
+        eager_npu_draft_metadata = (
+            not envs.SGLANG_NPU_DSV41_DRAFT_METADATA_GLUE_GRAPH.get()
+            and model_runner.is_draft_worker
+            and model_runner.spec_algorithm.is_dspark()
+            and torch.device(self.device).type == "npu"
+        )
+        if eager_npu_draft_metadata:
+            logger.info("DSpark Draft metadata prep on the replay stream.")
+        enable_metadata_glue = (
+            not eager_npu_draft_metadata
+            and envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH.get()
+        )
         if enable_metadata_glue and model_runner.spec_algorithm.is_dflash_family():
             logger.warning(
                 "SGLANG_ENABLE_METADATA_GLUE_GRAPH is incompatible with "
@@ -648,7 +661,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # The DSpark draft runner's prep has no host-fed plan, so the guard above does
         # not apply where its backend says so.
         self._draft_metadata_glue = (
-            self._metadata_glue is None and self._glues_draft_metadata()
+            not eager_npu_draft_metadata
+            and self._metadata_glue is None
+            and self._glues_draft_metadata()
         )
         # Likewise the DSpark target verify runner's static prep, behind its own switch.
         self._target_metadata_glue = (

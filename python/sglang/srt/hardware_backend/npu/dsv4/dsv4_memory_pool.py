@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import collections.abc
 import logging
+from functools import lru_cache
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
@@ -78,6 +79,40 @@ def _apply_swa_rope(
 def _zero_dead_swa_rows(cache: torch.Tensor, dead: torch.Tensor) -> torch.Tensor:
     rows = dead.reshape(-1, *([1] * (cache.dim() - 1)))
     return torch.where(rows, cache.new_zeros(()), cache)
+
+
+@lru_cache(maxsize=None)
+def _draft_commit_writer(eps: float, rope_dim: int, block_size: int, positions_dtype: str):
+    from sglang.srt.hardware_backend.npu.dsv4.flashmla_kv_ops.asc.fused_transform import (
+        fused_norm_rope_cast_store_kvcache_tl,
+    )
+    from sglang.srt.hardware_backend.npu.dsv4.flashmla_kv_ops.cache_common import V41_FORMAT
+
+    width = V41_FORMAT.quantized_elements
+    return fused_norm_rope_cast_store_kvcache_tl(
+        1,
+        width,
+        do_norm=True,
+        norm_eps=eps,
+        do_rope=True,
+        rotary_dim=rope_dim,
+        rope_offset=width - rope_dim,
+        positions_dtype=positions_dtype,
+        is_neox=False,
+        conjugate=False,
+        cast_fmt=V41_FORMAT.quantized_dtype,
+        num_per_channels=V41_FORMAT.elements_per_sf,
+        round_sf=True,
+        sf_format=V41_FORMAT.sf_format,
+        return_bf16=False,
+        bf16_stage="transform",
+        return_quant=False,
+        cache_layout=V41_FORMAT,
+        block_size=block_size,
+        # The legacy NPU RoPE gathers FP32 coefficients and casts them to BF16.
+        round_rope_coefficients=True,
+        native_mx_ceil=True,
+    )
 
 
 @triton.jit
@@ -1458,6 +1493,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         eps_list: List[float],
         freqs_cis_list: List[torch.Tensor],
         positions: torch.Tensor,
+        packed_rope_tables: Optional[Tuple[Optional[torch.Tensor], ...]] = None,
     ) -> bool:
         """Write DSpark context KV for all draft stages.
 
@@ -1500,6 +1536,35 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         if rows == 0:
             return decide(True, "empty batch")
         if pool.layout is NPUDSV4KVLayout.V41_SWA_FP8:
+            if (
+                envs.SGLANG_NPU_DSV41_DRAFT_FUSED_COMMIT_WRITER.get()
+                and self._npu_window_generation == "v41"
+                and packed_rope_tables is not None
+                and len(packed_rope_tables) == len(kvs)
+                and all(table is not None for table in packed_rope_tables)
+                and all(weight.dtype == torch.bfloat16 for weight in kv_weights)
+            ):
+                position_dtype = "int32" if positions.dtype == torch.int32 else "int64"
+                for layer_id, kv, weight, eps, table in zip(
+                    layer_ids, kvs, kv_weights, eps_list, packed_rope_tables
+                ):
+                    cache = pool.kv_buffer[self._swa_local_layer_id(layer_id)]
+                    writer = _draft_commit_writer(
+                        eps, table.shape[1], cache.shape[1], position_dtype
+                    )
+                    writer(
+                        kv,
+                        weight,
+                        positions,
+                        table,
+                        None,
+                        None,
+                        None,
+                        None,
+                        cache.view(torch.uint8)[:, :, 0, :],
+                        swa_loc,
+                    )
+                return decide(True, "3-stage 528B ring with fused commit writers")
             if not envs.SGLANG_NPU_DSV41_DRAFT_SHARE_COMMIT_ROPE.get():
                 return decide(False, "528B shared commit RoPE disabled")
             stages = zip(layer_ids, kvs, kv_weights, eps_list, freqs_cis_list)

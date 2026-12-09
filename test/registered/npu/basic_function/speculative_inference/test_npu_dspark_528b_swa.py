@@ -1,7 +1,10 @@
 import pytest
 import torch
 
-from sglang.srt.hardware_backend.npu.dsv4.draft_swa_indices import build_draft_swa_slots
+from sglang.srt.hardware_backend.npu.dsv4.draft_swa_indices import (
+    DraftSWAReplay,
+    build_draft_swa_slots,
+)
 from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 from sglang.test.ci.ci_register import register_npu_ci
 
@@ -117,7 +120,8 @@ def test_direct_draft_ring_matches_paged_slots_on_replay():
         torch.testing.assert_close(lengths.cpu(), ref_lengths.cpu(), rtol=0, atol=0)
 
 
-def test_528b_commit_matches_per_layer_writer_on_replay(monkeypatch):
+@pytest.mark.parametrize("fused_writer", [False, True])
+def test_528b_commit_matches_per_layer_writer_on_replay(monkeypatch, fused_writer):
     """The complete packed ring, including the sink, must match the old writer."""
     if not is_ascend_950():
         pytest.skip("requires Ascend 950")
@@ -139,9 +143,14 @@ def test_528b_commit_matches_per_layer_writer_on_replay(monkeypatch):
         ring = object.__new__(DSV41NPUSingleKVPool)
         ring.layout, ring.size = NPUDSV4KVLayout.V41_SWA_FP8, 256
         ring.kv_buffer = [
-            torch.full((257, 528), 71, dtype=torch.uint8, device="npu")
+            torch.full((3, 128, 1, 528), 71, dtype=torch.uint8, device="npu").view(
+                torch.float8_e4m3fn
+            )
             for _ in range(3)
         ]
+        # The production pool starts with a zero sink outside the live ring.
+        for cache in ring.kv_buffer:
+            cache.view(torch.uint8).flatten(0, 2)[ring.size].zero_()
         pool.swa_kv_pool = ring
         return pool
 
@@ -163,8 +172,21 @@ def test_528b_commit_matches_per_layer_writer_on_replay(monkeypatch):
     }
     monkeypatch.setenv("SGLANG_NPU_DSV41_FUSED_COMMIT_KV", "1")
     monkeypatch.delenv("SGLANG_NPU_DSV41_DRAFT_SHARE_COMMIT_ROPE", raising=False)
+    monkeypatch.delenv("SGLANG_NPU_DSV41_DRAFT_FUSED_COMMIT_WRITER", raising=False)
     assert not opt.set_swa_key_buffer_radix_fused_norm_rope_stacked(**arguments)
-    monkeypatch.setenv("SGLANG_NPU_DSV41_DRAFT_SHARE_COMMIT_ROPE", "1")
+    if fused_writer:
+        arguments["packed_rope_tables"] = tuple(
+            torch.cat((table.real, table.imag), dim=-1) for table in tables
+        )
+        monkeypatch.setenv("SGLANG_NPU_DSV41_DRAFT_FUSED_COMMIT_WRITER", "1")
+    else:
+        monkeypatch.setenv("SGLANG_NPU_DSV41_DRAFT_SHARE_COMMIT_ROPE", "1")
+
+    def fill_test_keys():
+        for key in keys:
+            key.normal_()
+            key[0].zero_()
+            key[:, 32:64].mul_(1e-6)
 
     def write_both():
         for i in range(3):
@@ -173,6 +195,7 @@ def test_528b_commit_matches_per_layer_writer_on_replay(monkeypatch):
             )
         assert opt.set_swa_key_buffer_radix_fused_norm_rope_stacked(**arguments)
 
+    fill_test_keys()
     write_both()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
@@ -180,8 +203,62 @@ def test_528b_commit_matches_per_layer_writer_on_replay(monkeypatch):
     for new_slots in ([0, -1, 127, 255], [-1, -1, 128, 0]):
         slots.copy_(torch.tensor(new_slots, dtype=slots.dtype))
         pos.add_(7)
-        for key in keys:
-            key.normal_()
+        fill_test_keys()
         graph.replay()
         for a, b in zip(ref.swa_kv_pool.kv_buffer, opt.swa_kv_pool.kv_buffer):
-            torch.testing.assert_close(a, b, rtol=0, atol=0)
+            torch.testing.assert_close(a.view(torch.uint8), b.view(torch.uint8), rtol=0, atol=0)
+
+
+def test_swa_only_draft_replay_refreshes_slots_lengths_and_cycle_bank():
+    if not is_ascend_950():
+        pytest.skip("requires Ascend 950")
+
+    device = "npu"
+    width, ring, page = 3, 256, 128
+    req = torch.tensor([6, 3, 7], device=device, dtype=torch.int64)
+    live = torch.tensor([257, 0, 0], device=device, dtype=torch.int32)
+    final = torch.tensor([260, 3, 3], device=device, dtype=torch.int32)
+    positions = torch.tensor([257, 258, 259, 0, 1, 2, 0, 1, 2], device=device)
+    floor = torch.zeros(8, device=device, dtype=torch.int64)
+    floor[6] = 255
+    page_ids = torch.arange(8, dtype=torch.int32, device=device) % (ring // page)
+    table = torch.empty((3, 8), device=device, dtype=torch.int32)
+    slots = torch.empty((9, 1, 256), device=device, dtype=torch.int32)
+    lengths = torch.empty((9, 1), device=device, dtype=torch.int32)
+    actual_kv = torch.empty_like(live)
+    write_loc = torch.empty_like(positions)
+    cycle = torch.empty_like(live)
+    old_slots, old_lens = torch.empty_like(slots), torch.empty_like(lengths)
+
+    def fused():
+        build_draft_swa_slots(
+            live, req, floor, table, slots, lengths,
+            window=128, draft_width=width, page_size=page, ring_size=ring,
+            replay=DraftSWAReplay(positions, final, actual_kv, write_loc, cycle, 2),
+        )
+
+    def check():
+        table.copy_(req[:, None] * (ring // page) + page_ids)
+        build_draft_swa_slots(
+            live[:2], req[:2], floor, table, old_slots, old_lens,
+            window=128, draft_width=width, page_size=page,
+        )
+        torch.testing.assert_close(slots, old_slots, atol=0, rtol=0)
+        torch.testing.assert_close(lengths, old_lens, atol=0, rtol=0)
+        torch.testing.assert_close(actual_kv, torch.where(live > 0, final, live).clamp(min=1), atol=0, rtol=0)
+        torch.testing.assert_close(write_loc, req.repeat_interleave(width)*ring+positions.remainder(ring), atol=0, rtol=0)
+        torch.testing.assert_close(cycle, req.to(torch.int32), atol=0, rtol=0)
+
+    fused()
+    torch.npu.synchronize()
+    g = torch.npu.NPUGraph()
+    with torch.npu.graph(g):
+        fused()
+    g.replay()
+    check()
+    live[1] = 383
+    final[1] = 386
+    req[0] = 1
+    positions[3:6] = torch.tensor([383, 384, 385], device=device)
+    g.replay()
+    check()

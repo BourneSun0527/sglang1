@@ -6,7 +6,9 @@ from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import swa_ring_
 from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     BuildCommitInjectLayout,
     BuildRingCommitInjectLayout,
+    committed_ring_swa_locations,
 )
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
@@ -358,6 +360,28 @@ class TargetHiddenKvInjector:
                 "(per-token draft req_pool_indices)."
             )
         ring = pool.swa_req_ring_size
+        # Static Verify already staged one position and one request slot per row.
+        # Prefill also uses this method, with a separate final-position mask.
+        if (
+            envs.SGLANG_NPU_DSV41_FUSED_RING_COMMIT_INJECT.get()
+            and positions.device.type == "npu"
+            and final_pos is None
+            and commit_lens is not None
+            and cache_loc_2d is not None
+            and positions.numel() > 0
+            and positions.numel() == state_slot.numel() == cache_loc_2d.numel()
+            and commit_lens.numel() == cache_loc_2d.shape[0]
+            and positions.is_contiguous()
+            and state_slot.is_contiguous()
+            and commit_lens.is_contiguous()
+        ):
+            return committed_ring_swa_locations(
+                state_slots=state_slot,
+                positions=positions,
+                commit_lens=commit_lens,
+                stride=cache_loc_2d.shape[1],
+                ring_stride=ring,
+            )
         win = pool.sliding_window
         pos = positions.to(torch.int64)
         loc = swa_ring_rows(state_slot, pos, ring)

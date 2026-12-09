@@ -63,6 +63,8 @@ def _fused_norm_rope_cast_store_kvcache_kernel(
     retain_input: bool = True,
     input_is_flat: bool = True,
     input_head_burst: bool = True,
+    round_rope_coefficients: bool = False,
+    native_mx_ceil: bool = False,
 ):
     """Fuse row transforms with independent RSTD and consumer batch sizes."""
     _VL_B16 = 128
@@ -296,6 +298,7 @@ def _fused_norm_rope_cast_store_kvcache_kernel(
             reciprocal_lut_enabled,
             group_size=group_size,
             round_sf=round_sf,
+            native_mx_ceil=native_mx_ceil,
         )
         compute_amax, _, quantize_value = make_kv_quant_impl(
             is_fp4,
@@ -476,8 +479,20 @@ def _fused_norm_rope_cast_store_kvcache_kernel(
                                             if do_rope and p == head_dim // _VL_B16 - 1:
                                                 cossin_row = h // num_heads
                                                 cosine = S.vld(cossin_ub[cossin_row, 0])
+                                                if round_rope_coefficients:
+                                                    cosine = S.vcvt(
+                                                        S.vcvt(cosine, T.bfloat16, part=0),
+                                                        T.float32,
+                                                        part=0,
+                                                    )
                                                 if rotary_dim == 128:  # noqa: SIM108 -- Avoid emitting the unused UB load.
                                                     sine = S.vld(cossin_ub[cossin_row, half_rotary_dim])
+                                                    if round_rope_coefficients:
+                                                        sine = S.vcvt(
+                                                            S.vcvt(sine, T.bfloat16, part=0),
+                                                            T.float32,
+                                                            part=0,
+                                                        )
                                                 else:
                                                     sine = cosine
                                                 if do_norm:
@@ -740,6 +755,8 @@ def fused_norm_rope_cast_store_kvcache_tl(num_heads: int, head_dim: int, **kwarg
         token_interleaved=store_cache and cache_layout.token_interleaved,
         block_size=block_size,
         small_batch=False,
+        round_rope_coefficients=kwargs.get("round_rope_coefficients", False),
+        native_mx_ceil=kwargs.get("native_mx_ceil", False),
     )
 
     def _launch(

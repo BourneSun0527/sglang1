@@ -6340,10 +6340,8 @@ class DeepseekV4AscendAttnBackend(
         """Whether this replay can use the fused draft metadata launch.
 
         Scoped to the DSpark draft worker's static verify replay with a SWA
-        ring; ragged/CP replays keep the eager chain.  The 528B physical-slot
-        layout is covered too: the fused launch seeds the page table and the
-        sparse slots are resolved by a follow-up ``build_draft_swa_slots``
-        launch (the seed must land first).
+        ring; ragged/CP replays keep the eager chain. The 528B SWA-only path
+        writes physical slots and replay metadata in the same launch.
         """
         if not envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED.get():
             return False
@@ -6363,11 +6361,50 @@ class DeepseekV4AscendAttnBackend(
             ctx.tokens_per_bs
         ):
             return False
+        if self._draft_uses_528b and not self._dsv4_has_low_ratio:
+            # The SWA-only draft has no compression window or live-mask
+            # buffers. Its fused replay writes the physical ring directly.
+            return (
+                ctx.v4 is None
+                and not fm.dsv4_explicit_state_block_tables
+                and self._draft_swa_ring_size % self.page_size == 0
+                and fm.ori_sparse_indices is not None
+                and fm.ori_topk_length is not None
+            )
         return (
             getattr(fm, "ori_sparse_indices", None) is not None
             and getattr(fm, "ori_topk_length", None) is not None
             and getattr(fm, "dsv41_win_sparse_indices", None) is not None
             and getattr(fm, "dsv41_live_mask_buf", None) is not None
+        )
+
+    def _refresh_swa_only_draft_metadata(self, ctx) -> None:
+        from sglang.srt.hardware_backend.npu.dsv4.draft_swa_indices import (
+            DraftSWAReplay,
+            build_draft_swa_slots,
+        )
+
+        fm = ctx.fm
+        batch = ctx.forward_batch
+        build_draft_swa_slots(
+            ctx.live_seq_lens,
+            batch.req_pool_indices,
+            getattr(self.token_to_kv_pool, "swa_valid_from", None),
+            fm.swa_page_table,
+            fm.ori_sparse_indices,
+            fm.ori_topk_length,
+            window=self._dsv4_sliding_window_size,
+            draft_width=ctx.tokens_per_bs,
+            page_size=self.page_size,
+            ring_size=self._draft_swa_ring_size,
+            replay=DraftSWAReplay(
+                positions=batch.positions,
+                final_seq_lens=ctx.final_seq_lens,
+                actual_seq_lengths_kv=fm.actual_seq_lengths_kv,
+                swa_loc=fm.swa_loc,
+                cycle_state=fm.dsv4_cycle_state_block_table,
+                live_requests=ctx.raw_bs,
+            ),
         )
 
     def _refresh_draft_metadata_glue(self, ctx) -> bool:
@@ -6381,6 +6418,32 @@ class DeepseekV4AscendAttnBackend(
         kernel is unavailable so the caller can run the eager chain instead; a
         failure during capture propagates rather than half-capturing a graph.
         """
+        swa_only = self._draft_uses_528b and not self._dsv4_has_low_ratio
+        try:
+            if swa_only:
+                self._refresh_swa_only_draft_metadata(ctx)
+            else:
+                self._refresh_draft_compressed_metadata(ctx)
+        except Exception:
+            if _dsv41_is_capturing():
+                raise
+            self._draft_glue_failed = True
+            logger.warning(
+                "DSV4.1 fused draft metadata glue is unavailable on this NPU; "
+                "falling back to the PyTorch chain for the rest of the process.",
+                exc_info=True,
+            )
+            return False
+        if not swa_only:
+            ctx.fm.dsv41_draft_glue_filled = True
+            if self._dsv4_has_low_ratio:
+                self._refresh_graph_dsv41_index_page_tables(ctx.fm)
+            self._refresh_graph_explicit_state_block_tables(ctx)
+        self._refresh_graph_kernel_metadata(ctx)
+        self.forward_metadata = ctx.fm
+        return True
+
+    def _refresh_draft_compressed_metadata(self, ctx) -> None:
         from sglang.kernels.ops.speculative.dspark.draft_metadata_glue import (
             build_draft_metadata,
         )
@@ -6408,70 +6471,51 @@ class DeepseekV4AscendAttnBackend(
             )
             for ratio in ratios
         ]
-        try:
-            build_draft_metadata(
-                positions=positions,
-                seq_lens=ctx.live_seq_lens,
-                final_lens=ctx.final_seq_lens,
-                req_pool=ctx.forward_batch.req_pool_indices.reshape(-1),
-                valid_from=getattr(self.token_to_kv_pool, "swa_valid_from", None),
-                floor=floor,
-                cycle_state=getattr(fm, "dsv4_cycle_state_block_table", None),
-                start_pos=fm.start_pos,
-                seqused=fm.seqused,
-                actual_kv=fm.actual_seq_lengths_kv,
-                live_mask=fm.dsv41_live_mask_buf,
-                win_indices=fm.dsv41_win_sparse_indices,
-                win_lengths=fm.dsv41_win_topk_length,
-                cmp_lengths=[
-                    getattr(fm, f"dsv41_cmp_topk_length_c{ratio}") for ratio in ratios
-                ],
-                ratios=ratios,
-                sparse_indices=fm.ori_sparse_indices,
-                sparse_lengths=fm.ori_topk_length,
-                swa_loc=fm.swa_loc,
-                page_table=self.graph_metadata["swa_page_table"],
-                raw_rows=raw_bs * w,
-                raw_req=raw_bs,
-                window=int(self._dsv4_sliding_window_size),
-                draft_width=w,
-                index_topk=int(self._dsv4_index_topk),
-                ring=ring,
-                ring_pages=ring // int(self.page_size),
-                page_size=int(self.page_size),
-                raw_out_loc=raw_out_loc,
-                out_loc_count=out_loc_count,
-                ratio_rows=ratio_rows,
-                sparse_physical=self._draft_uses_528b,
+        build_draft_metadata(
+            positions=positions,
+            seq_lens=ctx.live_seq_lens,
+            final_lens=ctx.final_seq_lens,
+            req_pool=ctx.forward_batch.req_pool_indices.reshape(-1),
+            valid_from=getattr(self.token_to_kv_pool, "swa_valid_from", None),
+            floor=floor,
+            cycle_state=getattr(fm, "dsv4_cycle_state_block_table", None),
+            start_pos=fm.start_pos,
+            seqused=fm.seqused,
+            actual_kv=fm.actual_seq_lengths_kv,
+            live_mask=fm.dsv41_live_mask_buf,
+            win_indices=fm.dsv41_win_sparse_indices,
+            win_lengths=fm.dsv41_win_topk_length,
+            cmp_lengths=[
+                getattr(fm, f"dsv41_cmp_topk_length_c{ratio}") for ratio in ratios
+            ],
+            ratios=ratios,
+            sparse_indices=fm.ori_sparse_indices,
+            sparse_lengths=fm.ori_topk_length,
+            swa_loc=fm.swa_loc,
+            page_table=self.graph_metadata["swa_page_table"],
+            raw_rows=raw_bs * w,
+            raw_req=raw_bs,
+            window=int(self._dsv4_sliding_window_size),
+            draft_width=w,
+            index_topk=int(self._dsv4_index_topk),
+            ring=ring,
+            ring_pages=ring // int(self.page_size),
+            page_size=int(self.page_size),
+            raw_out_loc=raw_out_loc,
+            out_loc_count=out_loc_count,
+            ratio_rows=ratio_rows,
+            sparse_physical=self._draft_uses_528b,
+        )
+        if self._draft_uses_528b:
+            # The 528B layout stores physical slots; resolve them through
+            # the page table this launch just seeded.  A separate launch
+            # keeps the seed -> gather ordering the single kernel cannot.
+            self._build_draft_flashmla_slots(
+                fm,
+                ctx.live_seq_lens[:raw_bs],
+                ctx.forward_batch.req_pool_indices[:raw_bs],
+                w,
             )
-            if self._draft_uses_528b:
-                # The 528B layout stores physical slots; resolve them through
-                # the page table this launch just seeded.  A separate launch
-                # keeps the seed -> gather ordering the single kernel cannot.
-                self._build_draft_flashmla_slots(
-                    fm,
-                    ctx.live_seq_lens[:raw_bs],
-                    ctx.forward_batch.req_pool_indices[:raw_bs],
-                    w,
-                )
-        except Exception:
-            if _dsv41_is_capturing():
-                raise
-            self._draft_glue_failed = True
-            logger.warning(
-                "DSV4.1 fused draft metadata glue is unavailable on this NPU; "
-                "falling back to the PyTorch chain for the rest of the process.",
-                exc_info=True,
-            )
-            return False
-        fm.dsv41_draft_glue_filled = True
-
-        if self._dsv4_has_low_ratio:
-            self._refresh_graph_dsv41_index_page_tables(fm)
-        self._refresh_graph_explicit_state_block_tables(ctx)
-        self._refresh_graph_kernel_metadata(ctx)
-        self.forward_metadata = fm
-        return True
 
     def enable_early_verify_metadata(self) -> None:
         """Called by the target verify runner whose own predicate stages the

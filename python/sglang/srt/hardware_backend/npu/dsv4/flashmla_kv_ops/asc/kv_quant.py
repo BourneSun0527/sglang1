@@ -58,6 +58,7 @@ def make_kv_scale_impl(
     *,
     group_size: int = 16,
     round_sf: bool = True,
+    native_mx_ceil: bool = False,
 ) -> Any:
     """Encode group maxima and return their exact FP32 inverse scales.
 
@@ -67,6 +68,7 @@ def make_kv_scale_impl(
     the unrounded FP32 scale format stores that quotient directly.
     """
     fp4_e4m3_scale = is_fp4 and sf_format == "e4m3"
+    assert not native_mx_ceil or (not is_fp4 and sf_format == "ue8m0" and round_sf and group_size == 32)
     quant_max = FLOAT4_E2M1_MAX if is_fp4 else FLOAT8E4M3_MAX
     inv_quant_max = 1.0 / quant_max
     clamp_min = FP4_AMAX_MARGIN if is_fp4 else FP8_AMAX_MARGIN
@@ -96,7 +98,18 @@ def make_kv_scale_impl(
     @T.macro
     def compute_scale(amax: Any, table: Any = None):
         clamped = S.vmaxs(amax, clamp_min)
-        if sf_format == "e4m3":
+        if native_mx_ceil:
+            # CEIL E4M3 scale uses 448 = 1.75 * 2**8. Comparing the
+            # significand avoids dividing tiny groups in FP32. Scale byte 0
+            # covers zero groups and the lowest representable exponent.
+            bits = T.reinterpret(amax, "uint32x64")
+            mantissa = S.vand(bits, S.vdup(0x007FFFFF, T.uint32))
+            exponent = S.vsub(T.reinterpret(S.vshrs(bits, 23), "int32x64"), S.vdup(8, T.int32))
+            exponent = S.vsel(S.vadds(exponent, 1), exponent, S.vcmps(mantissa, 0x00600000, op="gt"))
+            exponent = T.reinterpret(S.vmaxs(exponent, 0), "uint32x64")
+            inverse = T.reinterpret(S.vshls(S.vsub(S.vdup(254, T.uint32), exponent), 23), "float32x64")
+            return exponent, inverse
+        elif sf_format == "e4m3":
             # KV extension: quantize the scale first, then invert its decoded
             # value so quantization uses exactly the scale stored in the cache.
             sf_f = S.vmins(S.vmuls(clamped, inv_quant_max), FLOAT8E4M3_MAX)

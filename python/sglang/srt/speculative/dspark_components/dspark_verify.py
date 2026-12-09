@@ -698,7 +698,11 @@ class DsparkVerifyEpilogue:
         ):
             return
         if not runner.ragged_verify_mode:
-            self._static_epilogue(out, forward_batch)
+            self._static_epilogue(
+                out,
+                forward_batch,
+                capturing=runner.device_module.is_current_stream_capturing(),
+            )
             return
         self(
             compact_logits=out.next_token_logits,
@@ -740,7 +744,7 @@ class DsparkVerifyEpilogue:
         self._sim_greedy_bs = None
         self.sim_temperatures_buf[:bs].copy_(temperatures.view(-1))
 
-    def _static_epilogue(self, out, forward_batch) -> None:
+    def _static_epilogue(self, out, forward_batch, *, capturing: bool = False) -> None:
         bs = forward_batch.batch_size
         io = StaticVerifyIO(
             candidates=forward_batch.input_ids.view(bs, self.stride),
@@ -750,9 +754,6 @@ class DsparkVerifyEpilogue:
             req_pool_indices=forward_batch.req_pool_indices,
             out_cache_loc=forward_batch.out_cache_loc,
             positions=forward_batch.positions,
-        )
-        capturing = (
-            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
         )
         if capturing:
             self.static_io[bs] = io

@@ -2368,6 +2368,8 @@ class Envs:
     # Off by default: the Triton launch must be validated inside aclgraph
     # capture on the target NPU before it replaces the recordable PyTorch chain.
     SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED = EnvBool(False)
+    # Keep fused metadata kernels when running Draft prep outside its own graph.
+    SGLANG_NPU_DSV41_DRAFT_METADATA_GLUE_GRAPH = EnvBool(True)
     # DSpark draft replay: fold the five core input-slot copies into the draft
     # metadata glue graph (stable sources staged eagerly, copies + metadata
     # captured). NPU A5 DSV4.1 draft only; falls back to eager on capture failure.
@@ -2389,6 +2391,7 @@ class Envs:
     SGLANG_NPU_DSV41_DRAFT_DIRECT_SWA_SLOTS = EnvBool(False)
     # Share RoPE gathers across the three 528B draft context-KV writers.
     SGLANG_NPU_DSV41_DRAFT_SHARE_COMMIT_ROPE = EnvBool(False)
+    SGLANG_NPU_DSV41_DRAFT_FUSED_COMMIT_WRITER = EnvBool(False)
     SGLANG_NPU_DSPARK_SWA_528B = EnvBool(False)
     # DeepSeek-V4.1 bounded-replay tail: the tail runs no compressor (the source
     # layer's compressed KV / index K is written before the tail starts), so the

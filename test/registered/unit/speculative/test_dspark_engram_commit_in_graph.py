@@ -97,8 +97,6 @@ def test_engram_history_fused_accept_tail_matches_unfused(monkeypatch):
     """SGLANG_DSPARK_FUSED_ACCEPT_TAIL returns only gated lengths; the in-graph engram
     commit must still see the ungated ones, so both accepts leave the same history."""
     monkeypatch.setattr(dspark_verify, "engram_commit_history", _commit_reference)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     bs, stride, vocab = 5, 6, 64
     g = torch.Generator().manual_seed(7)
     target = torch.randint(0, vocab, (bs, stride), generator=g)
@@ -134,16 +132,20 @@ def test_engram_history_fused_accept_tail_matches_unfused(monkeypatch):
 
 @pytest.mark.parametrize("capturing", [False, True])
 def test_folds_engram_commit_only_under_capture(monkeypatch, capturing):
-    """Only a captured commit lets the worker skip its eager one; a captured static
-    epilogue also records its graph IO for the sampling-accept region."""
+    """The runner's capture state controls whether the worker skips the eager commit."""
     monkeypatch.setattr(dspark_verify, "engram_commit_history", lambda *a, **k: None)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    runner = SimpleNamespace(
+        model_runner=SimpleNamespace(is_draft_worker=False),
+        ragged_verify_mode=False,
+        device_module=SimpleNamespace(is_current_stream_capturing=lambda: capturing),
+    )
     bs, stride, vocab = 2, 6, 16
     epi = _epilogue_for_accept(
         fused=False, bs=bs, stride=stride, history=torch.zeros(4, 3, dtype=torch.int64)
     )
     fb = SimpleNamespace(
+        forward_mode=SimpleNamespace(is_target_verify=lambda: True),
         batch_size=bs,
         input_ids=torch.zeros(bs * stride, dtype=torch.int64),
         seq_lens=torch.full((bs,), 10),
@@ -151,10 +153,11 @@ def test_folds_engram_commit_only_under_capture(monkeypatch, capturing):
         out_cache_loc=torch.zeros(bs * stride, dtype=torch.int64),
         positions=torch.zeros(bs * stride, dtype=torch.int64),
     )
-    out = SimpleNamespace(
-        next_token_logits=torch.randn(bs * stride, vocab), hidden_states=None
+    out = dspark_verify.LogitsProcessorOutput(
+        next_token_logits=torch.randn(bs * stride, vocab),
+        hidden_states=torch.empty(bs * stride, 1),
     )
-    epi._static_epilogue(out, fb)
+    epi.capture_hook(runner, out, fb, bs * stride)
     assert epi.folds_engram_commit == capturing
     assert (bs in epi.static_io) == capturing
 

@@ -515,8 +515,8 @@ def build_ring_commit_inject_layout(
 
 @triton.jit
 def _ring_commit_inject_layout_kernel(
-    req_pool_ptr,
-    prefix_lens_ptr,
+    slots_ptr,
+    positions_base_ptr,
     block_pos_offsets_ptr,
     commit_lens_ptr,
     swa_loc_ptr,
@@ -525,23 +525,32 @@ def _ring_commit_inject_layout_kernel(
     stride,
     n,
     BLOCK: tl.constexpr,
+    PRECOMPUTED_POSITIONS: tl.constexpr = False,
 ):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
     r = offs // stride
     c = offs % stride
 
-    prefix = tl.load(prefix_lens_ptr + r, mask=mask, other=0).to(tl.int64)
-    pos_off = tl.load(block_pos_offsets_ptr + c, mask=mask, other=0).to(tl.int64)
-    slot = tl.load(req_pool_ptr + r, mask=mask, other=0).to(tl.int64)
+    if PRECOMPUTED_POSITIONS:
+        pos = tl.load(positions_base_ptr + offs, mask=mask, other=0).to(tl.int64)
+        slot = tl.load(slots_ptr + offs, mask=mask, other=0).to(tl.int64)
+    else:
+        prefix = tl.load(positions_base_ptr + r, mask=mask, other=0).to(tl.int64)
+        pos_off = tl.load(block_pos_offsets_ptr + c, mask=mask, other=0).to(tl.int64)
+        slot = tl.load(slots_ptr + r, mask=mask, other=0).to(tl.int64)
+        pos = prefix + pos_off
     commit_len = tl.load(commit_lens_ptr + r, mask=mask, other=0).to(tl.int64)
     committed = mask & (c.to(tl.int64) < commit_len)
 
-    pos = prefix + pos_off
-    loc = slot * ring_stride + pos % ring_stride
+    ring_offset = pos % ring_stride
+    # Match torch.remainder for sentinel positions as well as live positions.
+    ring_offset = tl.where(ring_offset < 0, ring_offset + ring_stride, ring_offset)
+    loc = slot * ring_stride + ring_offset
     swa = tl.where(committed, loc, -1).to(tl.int32)
     tl.store(swa_loc_ptr + offs, swa, mask=mask)
-    tl.store(positions_ptr + offs, pos, mask=mask)
+    if not PRECOMPUTED_POSITIONS:
+        tl.store(positions_ptr + offs, pos, mask=mask)
 
 
 def build_ring_commit_inject_layout_triton(
@@ -575,17 +584,48 @@ def build_ring_commit_inject_layout_triton(
     return CommitInjectLayoutResult(swa_loc=swa_loc, positions=positions)
 
 
+def committed_ring_swa_locations(
+    *,
+    state_slots: torch.Tensor,
+    positions: torch.Tensor,
+    commit_lens: torch.Tensor,
+    stride: int,
+    ring_stride: int,
+) -> torch.Tensor:
+    """Build static Verify's SWA write slots from its staged token positions."""
+    n = positions.numel()
+    swa_loc = torch.empty(n, dtype=torch.int32, device=positions.device)
+    block = 256
+    _ring_commit_inject_layout_kernel[(triton.cdiv(n, block),)](
+        state_slots,
+        positions,
+        None,
+        commit_lens,
+        swa_loc,
+        None,
+        ring_stride,
+        stride,
+        n,
+        BLOCK=block,
+        PRECOMPUTED_POSITIONS=True,
+    )
+    return swa_loc
+
+
 class BuildRingCommitInjectLayout:
     """Ring counterpart of ``BuildCommitInjectLayout``: one fused launch for the
     per-request SWA ring row, or the eager PyTorch chain as a fallback."""
 
     @classmethod
-    def execute(cls, *args, **kwargs) -> CommitInjectLayoutResult:
-        if envs.SGLANG_NPU_DSV41_FUSED_RING_COMMIT_INJECT.get() and inputs_on_cuda(
-            *args, **kwargs
+    def execute(
+        cls, *, req_pool_indices: torch.Tensor, **kwargs
+    ) -> CommitInjectLayoutResult:
+        if (
+            envs.SGLANG_NPU_DSV41_FUSED_RING_COMMIT_INJECT.get()
+            and req_pool_indices.device.type in ("cuda", "npu")
         ):
-            return cls.triton(*args, **kwargs)
-        return cls.torch(*args, **kwargs)
+            return cls.triton(req_pool_indices=req_pool_indices, **kwargs)
+        return cls.torch(req_pool_indices=req_pool_indices, **kwargs)
 
     @classmethod
     def torch(

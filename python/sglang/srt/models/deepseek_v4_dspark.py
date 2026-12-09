@@ -1080,6 +1080,11 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             )
             if fused is not None:
                 stages = list(self.stages)
+                writer_args = {}
+                if _is_npu and envs.SGLANG_NPU_DSV41_DRAFT_FUSED_COMMIT_WRITER.get():
+                    writer_args["packed_rope_tables"] = tuple(
+                        getattr(stage.self_attn, "_v41f_cos_sin", None) for stage in stages
+                    )
                 if fused(
                     layer_ids=[stage.self_attn.layer_id for stage in stages],
                     swa_loc=swa_loc,
@@ -1090,6 +1095,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                     eps_list=[stage.self_attn.eps for stage in stages],
                     freqs_cis_list=[stage.self_attn.freqs_cis for stage in stages],
                     positions=positions,
+                    **writer_args,
                 ):
                     return
         store_kv = (

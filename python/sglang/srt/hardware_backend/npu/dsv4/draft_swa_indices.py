@@ -1,8 +1,19 @@
 """Build physical FlashMLA slots for a block-noncausal DSpark window."""
 
+from typing import NamedTuple
+
 import torch
 import triton
 import triton.language as tl
+
+
+class DraftSWAReplay(NamedTuple):
+    positions: torch.Tensor
+    final_seq_lens: torch.Tensor
+    actual_seq_lengths_kv: torch.Tensor
+    swa_loc: torch.Tensor
+    cycle_state: torch.Tensor | None
+    live_requests: int
 
 
 @triton.jit
@@ -16,6 +27,11 @@ def _build_draft_swa_slots(
     batch_size,
     page_row_stride,
     num_pages,
+    positions,
+    final_seq_lens,
+    actual_kv,
+    swa_loc,
+    cycle_state,
     WINDOW: tl.constexpr,
     DRAFT_WIDTH: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
@@ -28,6 +44,18 @@ def _build_draft_swa_slots(
     columns = tl.arange(0, SPARSE_WIDTH)
     prefix_len = tl.load(seq_lens + request, mask=live, other=0).to(tl.int32)
     start = tl.maximum(prefix_len - WINDOW, 0)
+    if positions is not None:
+        # The fixed graph bucket includes padded requests. Slot lookup below
+        # still uses the live prefix only, but these buffers cover the bucket.
+        request_slot = tl.load(req_pool_indices + request).to(tl.int64)
+        pos = tl.load(positions + query).to(tl.int64)
+        tl.store(swa_loc + query, request_slot * RING_SIZE + pos % RING_SIZE)
+        if query % DRAFT_WIDTH == 0:
+            final_len = tl.load(final_seq_lens + request).to(tl.int32)
+            live_len = tl.load(seq_lens + request).to(tl.int32)
+            tl.store(actual_kv + request, tl.maximum(tl.where(live_len > 0, final_len, live_len), 1))
+            if cycle_state is not None:
+                tl.store(cycle_state + request, request_slot.to(tl.int32))
     if RING_SIZE or valid_from is not None:
         pool_slot = tl.load(req_pool_indices + request, mask=live, other=0)
     if valid_from is not None:
@@ -72,6 +100,7 @@ def build_draft_swa_slots(
     draft_width: int,
     page_size: int,
     ring_size: int = 0,
+    replay: DraftSWAReplay | None = None,
 ) -> None:
     """Fill [queries, 1, sparse_width] slots and [queries, 1] lengths in place.
 
@@ -79,6 +108,10 @@ def build_draft_swa_slots(
     request padding. Extra query rows get zero length and only -1 slots.
     With a direct ring, only the captured page capacity is needed from the
     table. Otherwise the kernel reads the per-request physical pages.
+    The SWA-only replay can also refresh the bucket's KV lengths, write
+    locations and optional cycle bank in the same launch. In that case
+    seq_lens and req_pool_indices cover the full bucket, and live_requests
+    records the live prefix consumed by the physical-slot lookup.
     """
     if slots_out.shape[0] == 0:
         return
@@ -89,9 +122,14 @@ def build_draft_swa_slots(
         None if ring_size else page_table,
         slots_out,
         lengths_out,
-        seq_lens.numel(),
+        seq_lens.numel() if replay is None else replay.live_requests,
         0 if ring_size else page_table.stride(0),
         page_table.shape[1],
+        None if replay is None else replay.positions,
+        None if replay is None else replay.final_seq_lens,
+        None if replay is None else replay.actual_seq_lengths_kv,
+        None if replay is None else replay.swa_loc,
+        None if replay is None else replay.cycle_state,
         window,
         draft_width,
         page_size,
