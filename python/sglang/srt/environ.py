@@ -2366,6 +2366,10 @@ class Envs:
     # Off by default: the Triton launch must be validated inside aclgraph
     # capture on the target NPU before it replaces the recordable PyTorch chain.
     SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED = EnvBool(False)
+    # DSpark draft replay: fold the five core input-slot copies into the draft
+    # metadata glue graph (stable sources staged eagerly, copies + metadata
+    # captured). NPU A5 DSV4.1 draft only; falls back to eager on capture failure.
+    SGLANG_NPU_DSV41_DRAFT_REPLAY_PREP_GRAPH = EnvBool(True)
     # DeepSeek-V4.1 DSpark commit inject (SWA ring): build the per-request ring
     # rows and positions with one Triton launch instead of the
     # arange/broadcast/where/mul/mod/add chain rebuilt every verify step.

@@ -92,15 +92,28 @@ class MetadataGlueGraph:
         self._states[key]["graph"].replay()
         self.replays += 1
 
-    def run(self, attn_backend, fb_view, key) -> None:
+    def run(self, attn_backend, fb_view, key, prep=None) -> None:
         """Run ``init_forward_metadata_out_graph`` for this replay, through the
-        captured glue graph once it is ready."""
+        captured glue graph once it is ready.
+
+        ``prep`` (optional) is a zero-argument callable of pointer-stable device
+        copies that must run before the metadata prep -- the draft replay's
+        input staging from its stable source buffers. It is captured into the
+        same graph, and runs eagerly whenever the graph is not used (warm-up,
+        disabled, or a failed capture), so the staging is never skipped.
+        """
+
+        def body() -> None:
+            if prep is not None:
+                prep()
+            attn_backend.init_forward_metadata_out_graph(fb_view)
+
         if any(
             backend.requires_eager_metadata for backend in self._leaves(attn_backend)
         ):
             self.disabled = True
             self.eager += 1
-            attn_backend.init_forward_metadata_out_graph(fb_view)
+            body()
             return
 
         st = self._states.get(key)
@@ -117,7 +130,7 @@ class MetadataGlueGraph:
 
         if st["warmups"] < self.NUM_WARMUP:
             st["warmups"] += 1
-            attn_backend.init_forward_metadata_out_graph(fb_view)
+            body()
             return
 
         is_npu = torch.device(self.device).type == "npu"
@@ -130,12 +143,12 @@ class MetadataGlueGraph:
             # captured while serving: other threads may use the device meanwhile
             if is_npu:
                 with torch.npu.graph(graph, stream=self._capture_stream):
-                    attn_backend.init_forward_metadata_out_graph(fb_view)
+                    body()
             else:
                 with torch.cuda.graph(
                     graph, stream=self._capture_stream, capture_error_mode="thread_local"
                 ):
-                    attn_backend.init_forward_metadata_out_graph(fb_view)
+                    body()
         except Exception:
             if self.strict:
                 raise
@@ -149,7 +162,7 @@ class MetadataGlueGraph:
             self.eager += 1
             # Ops under a failed capture were recorded, not executed — run
             # this step's prep for real.
-            attn_backend.init_forward_metadata_out_graph(fb_view)
+            body()
             return
 
         st["meta"] = [(b, b.forward_metadata) for b in self._leaves(attn_backend)]

@@ -103,6 +103,7 @@ from sglang.srt.model_executor.runner.flashinfer_autotune import (
     maybe_flashinfer_autotune_speculative_draft,
 )
 from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGraph
+from sglang.srt.model_executor.runner.replay_prep_stage import ReplayPrepStage
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend.base_breakable_graph_backend import (
     BaseBreakableGraphBackend,
@@ -663,6 +664,30 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self.device, strict=envs.SGLANG_IS_IN_CI.get()
             )
         self._skip_glued_replay_view = envs.SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW.get()
+        # SGLANG_NPU_DSV41_DRAFT_REPLAY_PREP_GRAPH: give the draft replay's five
+        # core input slots stable source buffers and fold their copies plus the
+        # metadata prep into the glue graph. The draft batch is hand-built and
+        # always takes the normal (fill_from) replay path, never the pre-planned
+        # one, so the stage owns exactly those slots there.
+        self._draft_prep_stage: Optional[ReplayPrepStage] = None
+        if (
+            self._draft_metadata_glue
+            and torch.device(self.device).type == "npu"
+            and envs.SGLANG_NPU_DSV41_DRAFT_REPLAY_PREP_GRAPH.get()
+        ):
+            self._draft_prep_stage = ReplayPrepStage(
+                input_ids=self.buffers.input_ids,
+                positions=self.buffers.positions,
+                out_cache_loc=self.buffers.out_cache_loc,
+                req_pool_indices=self.buffers.req_pool_indices,
+                seq_lens=self.buffers.seq_lens,
+                seq_len_fill_value=self.seq_len_fill_value,
+            )
+            logger.info(
+                "Draft replay prep graph: input staging folded into the metadata "
+                "glue graph (%s).",
+                ", ".join(sorted(ReplayPrepStage.SLOTS)),
+            )
         self._padded_glue = (
             self._draft_metadata_glue or self._target_metadata_glue
         ) and not self.ragged_verify_mode
@@ -1746,6 +1771,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         early_staged = self._take_early_verify_metadata(
             forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged, key=glue_key
         )
+        skip_slots = STAGED_SLOTS if early_staged else frozenset()
+        if self._draft_prep_stage is not None:
+            # Stage the step into the stable sources; the prep graph copies them
+            # into the graph buffers together with the metadata prep below.
+            self._draft_prep_stage.stage(
+                forward_batch,
+                raw_bs=raw_bs,
+                raw_num_token=raw_num_token,
+                padded_bs=bs,
+                padded_num_tokens=padded_num_tokens,
+            )
+            skip_slots = skip_slots | ReplayPrepStage.SLOTS
         self.buffer_registry.fill_from(
             forward_batch,
             raw_bs=raw_bs,
@@ -1753,7 +1790,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             raw_num_tokens=raw_num_token,
             padded_num_tokens=padded_num_tokens,
             pp_proxy_tensors=pp_proxy_tensors,
-            skip_slots=STAGED_SLOTS if early_staged else frozenset(),
+            skip_slots=skip_slots,
         )
         if self._restage_skip and not early_staged:
             self._staged_inputs = self._staged_signature(forward_batch)
@@ -1948,13 +1985,24 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and forward_batch.mamba_track_indices is not None
         ):
             fb_view.mamba_track_indices = self._verify_checkpoint_ids[:bs]
+        prep = (
+            self._draft_prep_stage.prep(
+                padded_bs=bs, padded_num_tokens=num_tokens
+            )
+            if self._draft_prep_stage is not None
+            else None
+        )
         if glue_key is not None:
             self._glue_draft_inputs(fb_view, num_tokens)
             with self._prep_attention_variant(attention_variant):
-                self._metadata_glue.run(attn_backend, fb_view, glue_key)
+                self._metadata_glue.run(attn_backend, fb_view, glue_key, prep=prep)
         else:
             if self._metadata_glue is not None:
                 self._metadata_glue.note_not_routed()
+            # Not routed through the glue graph: the staging must still run, or
+            # the model graph would read last step's buffers.
+            if prep is not None:
+                prep()
             with self._prep_attention_variant(attention_variant):
                 attn_backend.init_forward_metadata_out_graph(fb_view)
 

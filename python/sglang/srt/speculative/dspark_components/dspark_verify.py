@@ -268,6 +268,10 @@ class TargetVerifyExecutor:
         token-keyed collective ops of the busy ranks' verify step."""
         device = self.model_runner.device
         if self.verify_epilogue is not None:
+            # Static epilogue under attention DP: an idle rank must not accept,
+            # commit KV or update Engram. begin_step(None, armed=False) zeroes
+            # every verify row and closes the gate, so even a replayed graph
+            # produces zero accept/commit lengths and skips every KV write.
             self.verify_epilogue.begin_step(None, armed=False)
         num_dummy_tokens = (
             idle_layout.graph_num_tokens if idle_layout is not None else 0
