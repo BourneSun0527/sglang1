@@ -2005,7 +2005,7 @@ class LowRatioCompressAscendBackendMixin:
         indices = self._dsv41_split_compress_indices(forward_batch)
         if indices is None:
             return None
-        block_idx, ctx_lens, tokens_per_req = indices
+        block_idx, ctx_lens, tokens_per_req, out_loc = indices
         try:
             import deep_gemm
             from sglang.srt.hardware_backend.npu.dsv4.dsv41_compress_state import (
@@ -2036,7 +2036,7 @@ class LowRatioCompressAscendBackendMixin:
         )
         deep_gemm.bf16_gemm_nt(tokens, weight, out[:, : 2 * dim])
         score, latent = out[:, : 2 * dim].chunk(2, dim=-1)
-        return compress_and_update_state_decode(
+        kv = compress_and_update_state_decode(
             score,
             latent,
             state_pool.state_cache_3d,
@@ -2045,19 +2045,63 @@ class LowRatioCompressAscendBackendMixin:
             max_seqlen_q=tokens_per_req,
             compress_ratio=2,
         )
+        # The tilelang kernel returns one row per query token (zero rows for
+        # tokens that do not end a compress block), but the tail metadata
+        # (positions_cmp_padding_c2 / c2_loc) and the pool writer use the
+        # fused op's min(n, n // ratio + bs) row contract. Compact back to
+        # that layout so the unfused tail and the fused-tail gate both stay
+        # row-aligned.
+        return self._compact_split_compress_rows(
+            kv,
+            (ctx_lens - 1).to(torch.int64),
+            out_loc,
+            int(forward_batch.batch_size),
+        )
+
+    def _compact_split_compress_rows(
+        self, kv: torch.Tensor, positions: torch.Tensor, out_loc: torch.Tensor, bs: int
+    ) -> torch.Tensor:
+        """Compact the split compressor's per-token rows to the pad-row
+        contract the ratio metadata (and every tail consumer) uses.
+
+        The keep predicate mirrors ``_dsv41_ratio_row_values`` (position
+        ends a compress block and the token's full slot is writable), so the
+        compacted rows stay 1:1 aligned with ``positions_cmp_padding_c2``
+        and ``c2_loc`` in eager builds, aclgraph replays and verify windows
+        alike.
+        """
+        ratio = 2
+        n, dim = kv.shape
+        pad = min(n, n // ratio + bs)
+        out = torch.zeros(pad, dim, dtype=kv.dtype, device=kv.device)
+        if n == 0 or pad == 0:
+            return out
+        keep = ((positions % ratio) == (ratio - 1)) & (
+            out_loc >= int(self.page_size)
+        )
+        self._stable_compact_rows(out, kv, keep)
+        return out
 
     def _dsv41_split_compress_indices(self, forward_batch):
-        """Per-token state-bank and final-length rows for the split compressor.
+        """Per-token state-bank, final-length and full-slot rows for the
+        split compressor.
 
         Graph buckets read the rows the replay pipeline refreshes in place;
         eager forwards expand the request tables here. Returns None whenever
         the token layout is not the uniform per-request one the expansion
-        assumes (ragged verify, mismatched row counts).
+        assumes (ragged verify, mismatched row counts). The fourth element
+        is the per-token full-pool slot row (0 where padded) the row
+        compaction's keep predicate needs, mirroring the metadata fill.
         """
         fm = self.forward_metadata
         block_idx = getattr(fm, "dsv41_split_block_idx", None)
         if block_idx is not None:
-            return block_idx, fm.dsv41_split_ctx_lens, fm.dsv41_split_within.shape[0]
+            return (
+                block_idx,
+                fm.dsv41_split_ctx_lens,
+                fm.dsv41_split_within.shape[0],
+                fm.dsv41_split_out_loc,
+            )
         banks = getattr(fm, "dsv4_cycle_state_block_table", None)
         positions = forward_batch.positions.reshape(-1)
         total_q = positions.numel()
@@ -2068,12 +2112,18 @@ class LowRatioCompressAscendBackendMixin:
         if dspark_layout is not None and dspark_layout(forward_batch) is not None:
             return None
         tokens_per_req = total_q // bs
-        # expand + reshape materializes the broadcast gather into its own
-        # rows, independent of the per-request table.
-        block_idx = banks.unsqueeze(1).expand(bs, tokens_per_req).reshape(-1)
+        # repeat_interleave instead of expand().reshape(-1): with a leading
+        # dim of 1 (bs == 1 buckets) reshape keeps a stride-0 view instead
+        # of materializing, and torch_npu rejects self-overlapping tensors
+        # as copy_ destinations and kernel inputs.
+        block_idx = banks.repeat_interleave(tokens_per_req)
         ctx_lens = positions.to(torch.int32)
         ctx_lens += 1
-        return block_idx, ctx_lens, tokens_per_req
+        out_loc = forward_batch.out_cache_loc.reshape(-1).to(torch.int64)
+        if out_loc.numel() < total_q:
+            out_loc = F.pad(out_loc, (0, total_q - out_loc.numel()))
+        out_loc = out_loc[:total_q]
+        return block_idx, ctx_lens, tokens_per_req, out_loc
 
     def _dsv41_split_compress_gates(self, forward_batch) -> bool:
         """Shared capture-time gate: the split path only stages for uniform
@@ -2099,6 +2149,7 @@ class LowRatioCompressAscendBackendMixin:
         fm.dsv41_split_within = None
         fm.dsv41_split_block_idx = None
         fm.dsv41_split_ctx_lens = None
+        fm.dsv41_split_out_loc = None
         if not self._dsv41_split_compress_gates(forward_batch):
             return
         banks = getattr(fm, "dsv4_cycle_state_block_table", None)
@@ -2111,22 +2162,40 @@ class LowRatioCompressAscendBackendMixin:
         fm.dsv41_split_within = torch.arange(
             tokens_per_req, dtype=torch.int32, device=positions.device
         )
-        fm.dsv41_split_block_idx = (
-            banks.unsqueeze(1).expand(bs, tokens_per_req).reshape(-1)
-        )
+        fm.dsv41_split_block_idx = banks.repeat_interleave(tokens_per_req)
         ctx_lens = positions.to(torch.int32)
         ctx_lens += 1
         fm.dsv41_split_ctx_lens = ctx_lens
+        # Per-token full-slot row for the compaction's keep predicate: capture
+        # fills the padded window; replay refresh scatters the unpadded raw
+        # rows in, padding rows keep 0 exactly like the metadata fills.
+        fm.dsv41_split_out_loc = torch.zeros(
+            total_q, dtype=torch.int64, device=positions.device
+        )
+        raw_out_loc = forward_batch.out_cache_loc.reshape(-1).to(torch.int64)
+        m = min(raw_out_loc.numel(), total_q)
+        if m > 0:
+            fm.dsv41_split_out_loc[:m] = raw_out_loc[:m]
 
     def _refresh_dsv41_split_compress_indices(self, ctx) -> None:
         """Replay refresh of the split compressor's per-token rows: one state
-        bank and one final length per token, derived from the request scalars
-        the cycle table and the mode rows just refreshed."""
+        bank, one final length and one full slot per token, derived from the
+        request scalars the cycle table and the mode rows just refreshed."""
         fm = ctx.fm
         within = getattr(fm, "dsv41_split_within", None)
         if within is None:
             return
         banks = fm.dsv4_cycle_state_block_table
+        out_loc = getattr(fm, "dsv41_split_out_loc", None)
+        if out_loc is not None:
+            # Same padded-scatter convention as the metadata refreshes: raw
+            # (unpadded) slots in front, 0 behind, so the keep predicate's
+            # slot filter drops the padding rows.
+            out_loc.zero_()
+            raw_out_loc = ctx.forward_batch.out_cache_loc.reshape(-1).to(torch.int64)
+            m = min(raw_out_loc.numel(), out_loc.numel())
+            if m > 0:
+                out_loc[:m] = raw_out_loc[:m]
         if within.numel() == 1:
             # Decode: one token per request; final length = start_pos + 1.
             fm.dsv41_split_block_idx.copy_(banks)
@@ -2135,10 +2204,11 @@ class LowRatioCompressAscendBackendMixin:
         else:
             # Verify: token i of a request sits at start_pos + i, so its final
             # length is start_pos + i + 1.
-            fm.dsv41_split_block_idx.copy_(
+            # Broadcast copy into a [bs, w] view: the flat
+            # expand().reshape(-1) source stays a stride-0 view for bs == 1
+            # buckets, which torch_npu refuses as self-overlapping.
+            fm.dsv41_split_block_idx.view(banks.shape[0], -1).copy_(
                 banks.unsqueeze(1)
-                .expand(banks.shape[0], within.shape[0])
-                .reshape(-1)
             )
             lens = fm.start_pos.unsqueeze(1) + within
             lens += 1
@@ -5993,6 +6063,32 @@ class DeepseekV4AscendAttnBackend(
             kept = in_bounds.to(torch.int64).sum()
             tail = torch.arange(dst.numel(), device=dst.device) >= kept
             dst.masked_fill_(tail, fill)
+
+    @staticmethod
+    def _stable_compact_rows(
+        dst: torch.Tensor,
+        values: torch.Tensor,
+        keep: torch.Tensor,
+    ) -> None:
+        """Row-wise variant of :meth:`_stable_compact_1d` for [n, dim] blocks.
+
+        Same scatter contract: every selected row lands at its ``cumsum - 1``
+        ordinal, rejected rows contribute zeros only, no NonZero and no
+        dynamic shapes, so it is safe to run inside a captured aclgraph.
+        """
+        n, dim = values.shape
+        dst.zero_()
+        if n == 0 or dst.numel() == 0:
+            return
+        keep = keep.reshape(-1)
+        ranks = torch.cumsum(keep.to(torch.int64), dim=0) - 1
+        in_bounds = keep & (ranks < dst.shape[0])
+        safe_ranks = ranks.clamp(min=0, max=dst.shape[0] - 1)
+        compact = values.to(dst.dtype)
+        compact = torch.where(in_bounds.unsqueeze(1), compact, torch.zeros_like(compact))
+        dst.scatter_add_(
+            0, safe_ranks.unsqueeze(1).expand(-1, dim), compact
+        )
 
     def _resolve_replay_lengths(
         self,
