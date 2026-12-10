@@ -1769,9 +1769,25 @@ class LowRatioCompressAscendBackendMixin:
         ratio = layer.compress_ratio
         compressor = layer.compressor
         fm = self.forward_metadata
+        fused_prepare = (
+            is_npu_arch35()
+            and decode_fast_path_enabled(envs.SGLANG_OPT_NPU_DSV41_FUSED_KV_PREPARE)
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        )
         if ratio == 1:
             # No gate and no pairing for ratio 1.
-            kv, _ = compressor.project(x)
+            kv = None
+            if fused_prepare:
+                from sglang.srt.hardware_backend.npu.dsv4.dsv41_kv_prepare import (
+                    try_project_c1,
+                )
+
+                kv = try_project_c1(compressor, x)
+            if kv is None:
+                kv, _ = compressor.project(x)
         else:
             # NPU needs the two separate projections below; fail here rather
             # than with an AttributeError deep inside the forward.
@@ -1798,6 +1814,24 @@ class LowRatioCompressAscendBackendMixin:
                 state_cache=state_pool.state_cache_3d,
                 state_block_table=fm.dsv4_cycle_state_block_table,
             )
+        if fused_prepare:
+            from sglang.srt.hardware_backend.npu.dsv4.dsv41_kv_prepare import (
+                try_prepare_compressed_kv,
+            )
+
+            # The fused kernel reads positions/slots and writes the cache;
+            # join their producer before launching it. It also returns the
+            # normalized, pre-RoPE latent needed by the Index-K projection.
+            self._join_verify_attention_metadata()
+            prepared = try_prepare_compressed_kv(
+                layer,
+                kv,
+                getattr(fm, f"positions_cmp_padding_c{ratio}", None),
+                getattr(fm, f"c{ratio}_loc", None),
+                self.token_to_kv_pool,
+            )
+            if prepared is not None:
+                return prepared
         out_dim = kv.shape[-1]
         kv = torch_npu.npu_rms_norm(kv, compressor.norm.weight, compressor.norm.eps)[0]
 
@@ -2072,6 +2106,14 @@ class LowRatioCompressAscendBackendMixin:
         ratio = layer.compress_ratio
         fm = self.forward_metadata
         pool = self.token_to_kv_pool
+        from sglang.srt.hardware_backend.npu.dsv4.dsv41_kv_prepare import (
+            FusedIndexKInputs,
+            store_prepared_index_k,
+        )
+
+        if isinstance(index_rope, FusedIndexKInputs):
+            store_prepared_index_k(indexer, latent, index_rope)
+            return
         # -1 rows are the compressor's padding rows; the operator skips them.
         cache_index = getattr(fm, f"c{ratio}_loc", None)
         if cache_index is None:

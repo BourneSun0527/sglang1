@@ -11,7 +11,8 @@ register_npu_ci(est_time=10, suite="extra-a-test-npu")
 
 @pytest.mark.parametrize("block_size", (8, 16))
 @pytest.mark.parametrize("implementation", ("tilelang", "torch"))
-def test_candidate_block_max_replay(block_size, implementation):
+@pytest.mark.parametrize("rows", (3, 65))
+def test_candidate_block_max_replay(block_size, implementation, rows):
     if not is_npu_arch35():
         pytest.skip("requires Ascend 950")
     if implementation == "tilelang":
@@ -26,31 +27,51 @@ def test_candidate_block_max_replay(block_size, implementation):
         )
 
     # A stride wider than the logical input and a tail past a 16K tile.
-    logits = torch.empty((3, 16416), dtype=torch.bfloat16, device="npu")[:, :16413]
-    lengths = torch.tensor([16413, 7, 0], dtype=torch.int32, device="npu")
+    logits = torch.empty((rows, 16416), dtype=torch.bfloat16, device="npu")[:, :16413]
+
+    def repeat_lengths(values):
+        return (values * ((rows + len(values) - 1) // len(values)))[:rows]
+
+    lengths = torch.tensor(
+        repeat_lengths([16413, 7, 0]), dtype=torch.int32, device="npu"
+    )
     logits.zero_()
-    block_max(logits, lengths, block_size)
+    candidate_topk = 16
+    block_max(logits, lengths, block_size, candidate_topk)
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        scores, counts = block_max(logits, lengths, block_size)
+        scores, counts, selected_counts = block_max(
+            logits, lengths, block_size, candidate_topk
+        )
 
-    for visible in ([16413, 7, 0], [16384, 16406, 129], [1, 0, 16413]):
+    for values in ([16413, 7, 0], [16384, 16406, 129], [1, 0, 16413]):
+        visible = repeat_lengths(values)
         source = (torch.arange(logits.numel()) % 113).reshape(logits.shape).bfloat16()
         # The next replay must read the new data, and the newest block must
         # win even when the row ends exactly on a block or tile boundary.
         source = source.roll(visible[0], dims=1)
+        source[0, 0] = torch.inf
+        source[1, :block_size] = -torch.inf
         logits.copy_(source)
         lengths.copy_(torch.tensor(visible, dtype=torch.int32))
         graph.replay()
         got = scores.cpu()
-        expected_counts = [(length + block_size - 1) // block_size for length in visible]
+        expected_counts = [
+            (length + block_size - 1) // block_size for length in visible
+        ]
         assert counts.tolist() == expected_counts
+        assert selected_counts.tolist() == [
+            min(n, candidate_topk) for n in expected_counts
+        ]
         for row, count in enumerate(expected_counts):
             if count:
-                expected = source[row, : (count - 1) * block_size].view(
-                    -1, block_size
-                ).amax(dim=1)
+                expected = (
+                    source[row, : (count - 1) * block_size]
+                    .view(-1, block_size)
+                    .amax(dim=1)
+                    .clamp_max(torch.finfo(torch.bfloat16).max)
+                )
                 torch.testing.assert_close(got[row, : count - 1], expected)
                 assert got[row, count - 1] == torch.inf
 
@@ -66,7 +87,10 @@ def test_paged_source_publishes_candidates_to_c1_consumer():
         c1_decode_topk,
         c1_mqa_ops,
     )
-    from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+    from sglang.srt.model_executor.forward_context import (
+        ForwardContext,
+        forward_context,
+    )
 
     ops = candidate_ops()
     if ops is None or c1_mqa_ops() is None:
@@ -80,8 +104,12 @@ def test_paged_source_publishes_candidates_to_c1_consumer():
     keys = cache[:, : page_size * 64].view(4, page_size, 64)
     final = torch.tensor([512], dtype=torch.int32, device="npu")
     metadata = SimpleNamespace(
-        actual_seq_lengths_q_pa=torch.tensor([0, rows], dtype=torch.int32, device="npu"),
-        c1_index_page_table=torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device="npu"),
+        actual_seq_lengths_q_pa=torch.tensor(
+            [0, rows], dtype=torch.int32, device="npu"
+        ),
+        c1_index_page_table=torch.tensor(
+            [[0, 1, 2, 3]], dtype=torch.int32, device="npu"
+        ),
     )
     backend = SimpleNamespace(
         forward_metadata=metadata,
@@ -100,8 +128,10 @@ def test_paged_source_publishes_candidates_to_c1_consumer():
         layer_id=20,
         compress_ratio=1,
         indexer=SimpleNamespace(
-            owns_k=True, is_candidate_source=True,
-            candidate_block_size=8, candidate_topk_blocks=32,
+            owns_k=True,
+            is_candidate_source=True,
+            candidate_block_size=8,
+            candidate_topk_blocks=32,
         ),
     )
 
@@ -113,13 +143,29 @@ def test_paged_source_publishes_candidates_to_c1_consumer():
     def run():
         with forward_context(ForwardContext(attn_backend=None)):
             DeepseekV4AscendAttnBackend._low_ratio_index_topk(
-                backend, layer, None, None, q, None, batch, store_index_k=False,
+                backend,
+                layer,
+                None,
+                None,
+                q,
+                None,
+                batch,
+                store_index_k=False,
             )
             blocks, counts = metadata.dsv41_candidate_blocks
             consumers = [
                 c1_decode_topk(
-                    metadata, q, scales, weights, cache, page_size, final,
-                    blocks, counts, 8, k=4,
+                    metadata,
+                    q,
+                    scales,
+                    weights,
+                    cache,
+                    page_size,
+                    final,
+                    blocks,
+                    counts,
+                    8,
+                    k=4,
                     source_rows=metadata.dsv41_c1_source_rows,
                 )
                 for _ in range(4)
@@ -140,7 +186,9 @@ def test_paged_source_publishes_candidates_to_c1_consumer():
         expected = torch.arange(first, first + 4, dtype=torch.int32).repeat(rows, 1)
         for output in [indices, *consumers]:
             torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
-        for row, (selected, count) in enumerate(zip(blocks.squeeze(1).tolist(), counts.flatten().tolist(), strict=True)):
+        for row, (selected, count) in enumerate(
+            zip(blocks.squeeze(1).tolist(), counts.flatten().tolist(), strict=True)
+        ):
             live_blocks = (length - rows + row + 8) // 8
             assert count == min(live_blocks, 32)
             assert live_blocks - 1 in selected[:count]
