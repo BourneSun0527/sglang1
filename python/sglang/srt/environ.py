@@ -585,9 +585,10 @@ class Envs:
     # Name of the stream (runtime_context.get_stream) the override runs on.
     # Point it at a stream leased elsewhere to share that stream.
     SGLANG_SIMULATE_ROUTING_STREAM = EnvStr("balanced_routing")
-    # Tokens per kernel block on the dual-stream path (power of two). Grouping
-    # tokens reduces the logical grid; device profiling establishes overlap.
-    SGLANG_SIMULATE_ROUTING_TOKENS_PER_BLOCK = EnvInt(32)
+    # Tokens per kernel block on the dual-stream path (power of two). Keep one
+    # token per program by default: packing a decode batch into one program can
+    # serialize expensive integer routing work and expose the simulation tail.
+    SGLANG_SIMULATE_ROUTING_TOKENS_PER_BLOCK = EnvInt(1)
     # Scoped torch.npu.set_stream_limit budgets for every simulation launch.
     # 0 leaves the corresponding dimension unchanged; both 0 disable the calls.
     SGLANG_SIMULATE_ROUTING_CUBE_LIMIT = EnvInt(0)

@@ -234,6 +234,58 @@ class TestSimulateBalancedRouting(CustomTestCase):
         self.assertTrue(torch.equal(interleaved_ids, expected_ids))
         torch.testing.assert_close(interleaved_weights, expected_weights)
 
+    @parameterized.expand(
+        [
+            ("single", 1, 77, 6, 16, 256, torch.int32),
+            ("two", 2, 77, 6, 16, 256, torch.int32),
+            ("four", 4, 77, 6, 16, 256, torch.int32),
+            ("target_ep8", 1, 32, 6, 8, 384, torch.int64),
+            ("draft_ep8", 1, 24, 3, 8, 384, torch.int64),
+        ]
+    )
+    def test_physical_mapping_matches_torch_reference(
+        self, _name, dup, tokens, k, ranks, experts, ids_dtype
+    ):
+        """Constant-divisor routing preserves shard offsets and replica picks."""
+        layer, shard, shards, ep_rank = 5, 1, 4, 3
+        mapping = torch.arange(experts * dup, device=DEVICE, dtype=torch.int32)
+        mapping = mapping.flip(0).reshape(experts, dup)
+        counts = torch.arange(experts, device=DEVICE, dtype=torch.int32) % dup + 1
+        bound = torch.tensor([tokens - 7], device=DEVICE)
+        rows = torch.arange(tokens, device=DEVICE, dtype=torch.int64)[:, None]
+        columns = torch.arange(k, device=DEVICE, dtype=torch.int64)[None, :]
+        offset = layer + shard * max(ranks, shards) // shards + shard * ranks
+        deals = rows * k + columns + offset
+        per_rank = experts // ranks
+        logical = (deals % ranks) * per_rank + (deals // ranks) % per_rank
+        copies = (ep_rank + rows * 23333) % counts[logical]
+        expected_ids = mapping[logical, copies]
+        expected_ids[tokens - 7 :] = -1
+        for block in (1, 32):
+            with self.subTest(tokens_per_block=block):
+                ids, weights = _alloc(tokens, k)
+                ids = ids.to(ids_dtype)
+                _simulate_balanced_routing(
+                    ids,
+                    weights,
+                    experts,
+                    random=False,
+                    num_ranks=ranks,
+                    layer_id=layer,
+                    token_shard_rank=shard,
+                    num_token_shards=shards,
+                    num_token_non_padded=bound,
+                    weight_scale=2.5,
+                    to_physical_map=mapping,
+                    logical_count=counts,
+                    ep_rank=ep_rank,
+                    tokens_per_block=block,
+                )
+                self.assertTrue(torch.equal(ids, expected_ids))
+                expected_weights = torch.full_like(weights, 2.5 / k)
+                expected_weights[tokens - 7 :] = 0
+                self.assertTrue(torch.equal(weights, expected_weights))
+
 
 if __name__ == "__main__":
     unittest.main()

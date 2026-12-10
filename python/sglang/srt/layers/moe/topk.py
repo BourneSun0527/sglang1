@@ -433,23 +433,23 @@ class PackedTopKOutput(NamedTuple):
 def _simulate_balanced_routing_kernel(
     topk_ids_ptr,
     topk_weights_ptr,
-    num_experts,
-    step,
-    num_ranks,
-    experts_per_rank,
+    num_experts: tl.constexpr,
+    step: tl.constexpr,
+    num_ranks: tl.constexpr,
+    experts_per_rank: tl.constexpr,
     deal_offset,
     inv_k,
     seed,
     token_shard_rank,
-    num_token_shards,
-    stride_im,
-    stride_ik,
-    stride_wm,
-    stride_wk,
+    num_token_shards: tl.constexpr,
+    stride_im: tl.constexpr,
+    stride_ik: tl.constexpr,
+    stride_wm: tl.constexpr,
+    stride_wk: tl.constexpr,
     num_non_padded_ptr,
     to_physical_map_ptr,
     logical_count_ptr,
-    num_duplicates,
+    num_duplicates: tl.constexpr,
     ep_rank,
     num_tokens,
     K: tl.constexpr,
@@ -487,6 +487,9 @@ def _simulate_balanced_routing_kernel(
     slots with the replica pick of DeepGEMM's MegaGate (``(ep_rank + t * 23333)
     % logical_count``), otherwise the remap happens later in
     ``_post_process_topk_ids``."""
+    # Geometry is static so power-of-two EP division/modulo and contiguous
+    # strides can fold. Layer/shard offsets and seeds stay runtime arguments
+    # to reuse the same compiled kernel across layers and eager launches.
     pid = tl.program_id(0)
     j = tl.arange(0, BLOCK_K)
     if BLOCK_M == 1:
@@ -503,13 +506,18 @@ def _simulate_balanced_routing_kernel(
             ) % experts_per_rank
         w = tl.full((BLOCK_K,), inv_k, tl.float32)
         if HAS_PHYSICAL_MAP:
-            count = tl.load(logical_count_ptr + gid, mask=mask, other=1)
-            dup = (ep_rank + t.to(tl.int64) * 23333) % count
-            gid = tl.load(
-                to_physical_map_ptr + gid.to(tl.int64) * num_duplicates + dup,
-                mask=mask,
-                other=0,
-            )
+            if num_duplicates == 1:
+                # Static placement has one replica: avoid a count load and
+                # per-slot 64-bit modulo just to recover column zero.
+                gid = tl.load(to_physical_map_ptr + gid, mask=mask, other=0)
+            else:
+                count = tl.load(logical_count_ptr + gid, mask=mask, other=1)
+                dup = (ep_rank + t.to(tl.int64) * 23333) % count
+                gid = tl.load(
+                    to_physical_map_ptr + gid.to(tl.int64) * num_duplicates + dup,
+                    mask=mask,
+                    other=0,
+                )
         if HAS_NON_PADDED:
             is_pad = t >= tl.load(num_non_padded_ptr)
             gid = tl.where(is_pad, -1, gid)
@@ -534,14 +542,16 @@ def _simulate_balanced_routing_kernel(
             ) % experts_per_rank
         w = tl.full((BLOCK_M, BLOCK_K), inv_k, tl.float32)
         if HAS_PHYSICAL_MAP:
-            rows = row_ok[:, None]
-            count = tl.load(logical_count_ptr + gid, mask=rows, other=1)
-            dup = (ep_rank + m.to(tl.int64)[:, None] * 23333) % count
-            gid = tl.load(
-                to_physical_map_ptr + gid.to(tl.int64) * num_duplicates + dup,
-                mask=rows,
-                other=0,
-            )
+            if num_duplicates == 1:
+                gid = tl.load(to_physical_map_ptr + gid, mask=mask, other=0)
+            else:
+                count = tl.load(logical_count_ptr + gid, mask=mask, other=1)
+                dup = (ep_rank + m.to(tl.int64)[:, None] * 23333) % count
+                gid = tl.load(
+                    to_physical_map_ptr + gid.to(tl.int64) * num_duplicates + dup,
+                    mask=mask,
+                    other=0,
+                )
         if HAS_NON_PADDED:
             is_pad = m[:, None] >= tl.load(num_non_padded_ptr)
             gid = tl.where(is_pad, -1, gid)

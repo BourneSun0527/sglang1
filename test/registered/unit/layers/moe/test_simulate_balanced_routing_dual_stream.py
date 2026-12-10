@@ -238,14 +238,39 @@ class TestSimulateBalancedRoutingDualStream(CustomTestCase):
         self.assertEqual(self.recorded[0].tolist(), self.buf.topk_idx.tolist())
         self.assertEqual(self.device.main.tail.end, 1 + GATE_US + 2 * WAIT_US)
         self.assertEqual(self.device.side.tail.end, 1 + GATE_US + WAIT_US)
-        # The override is one block for a decode-sized batch ...
-        self.assertEqual(self.launches[0]["tokens_per_block"], 32)
-        # ... and the gate's routing landed in scratch of its own.
+        # Preserve per-token parallelism unless grouping is explicitly selected.
+        self.assertEqual(self.launches[0]["tokens_per_block"], 1)
+        # The gate's routing landed in scratch of its own.
         for scratch, output in zip(
             self.gate_outputs, (self.buf.topk_idx, self.buf.topk_weights)
         ):
             self.assertNotEqual(scratch.data_ptr(), output.data_ptr())
         self.assertEqual(self.gate_outputs[0].tolist(), [[3, 3]] * 3)
+
+    def test_slow_override_also_overlaps_gate_row_masks(self):
+        """Independent gate masks must not delay the simulation fork."""
+
+        def row_masks(*args):
+            self.device.main.submit(lambda: None, duration=GATE_US)
+            return None, None
+
+        with (
+            patch.object(mega_gate, "_gate_row_masks", row_masks),
+            patch(__name__ + ".OVERRIDE_US", 2 * GATE_US),
+        ):
+            mega_gate.run_mega_gate(self.moe, self.hidden, None, self.buf)
+        self.assertEqual(self.buf.topk_idx.tolist(), [[0, 1], [2, 3], [-1, -1]])
+        self.assertEqual(self.device.main.tail.end, 1 + 2 * GATE_US + 2 * WAIT_US)
+
+    def test_failing_row_masks_still_join_the_override(self):
+        """An earlier fork must still be joined when gate preparation fails."""
+        with patch.object(
+            mega_gate, "_gate_row_masks", side_effect=RuntimeError("row masks failed")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "row masks failed"):
+                mega_gate.run_mega_gate(self.moe, self.hidden, None, self.buf)
+        self.device.main.tail.run()
+        self.assertEqual(self.buf.topk_idx.tolist(), [[0, 1], [2, 3], [-1, -1]])
 
     def test_standalone_outputs_feed_postprocessing(self):
         """Without the buffer the returned routing is the override's own tensors."""

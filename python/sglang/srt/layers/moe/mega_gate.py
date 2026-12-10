@@ -246,21 +246,6 @@ def run_mega_gate(
         and moe.gate.e_score_correction_bias_vl is not None
         and input_ids is not None
     )
-    valid, image = _gate_row_masks(
-        moe,
-        num_tokens,
-        bound,
-        input_ids if use_image else None,
-        hidden_states.device,
-        forward_batch,
-    )
-    hash_ids = None
-    if moe.is_hash:
-        token_ids = input_ids[:num_tokens]
-        if valid is not None:
-            token_ids = torch.where(valid, token_ids, 0)
-        hash_ids = moe.topk.tid2eid[token_ids].to(torch.int64)
-
     routed_scaling_factor = float(moe.routed_scaling_factor)
     fused_in_topk = moe.routed_scaling_factor_fused_in_topk
     in_buffer = buf is not None and not _captures_routed_experts(moe)
@@ -305,6 +290,22 @@ def run_mega_gate(
         if forked is not None:
             gate_out = None
     try:
+        # These masks are inputs to the real gate only. Build them after the
+        # fork so independent simulation can overlap gate preparation too.
+        valid, image = _gate_row_masks(
+            moe,
+            num_tokens,
+            bound,
+            input_ids if use_image else None,
+            hidden_states.device,
+            forward_batch,
+        )
+        hash_ids = None
+        if moe.is_hash:
+            token_ids = input_ids[:num_tokens]
+            if valid is not None:
+                token_ids = torch.where(valid, token_ids, 0)
+            hash_ids = moe.topk.tid2eid[token_ids].to(torch.int64)
         weights, ids = bf16_mega_gate(
             hidden_states,
             moe.gate.weight,
