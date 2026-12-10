@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 SUPPORTED_BLOCK_SIZES = (8, 16)
 
 
-def _torch_block_max(logits, lengths, block_size):
+def _torch_block_max(logits, lengths, block_size, candidate_topk):
     """Reference reduction with the same row pitch and newest-block rule as TileLang."""
     rows, width = logits.shape
     tail = -width % block_size
@@ -35,7 +35,11 @@ def _torch_block_max(logits, lengths, block_size):
     maxima.clamp_max_(torch.finfo(logits.dtype).max)
     maxima.masked_fill_(cols == counts[:, None] - 1, torch.inf)
     alignment = 1024 // logits.element_size()
-    return torch.nn.functional.pad(maxima, (0, -maxima.shape[1] % alignment)), counts
+    return (
+        torch.nn.functional.pad(maxima, (0, -maxima.shape[1] % alignment)),
+        counts,
+        counts.clamp_max(candidate_topk),
+    )
 
 
 @functools.cache
@@ -49,7 +53,9 @@ def candidate_ops():
         else:
             block_max = _torch_block_max
     except (ImportError, OSError) as exc:
-        logger.warning("C1 paged candidate generation unavailable; retaining QLI: %s", exc)
+        logger.warning(
+            "C1 paged candidate generation unavailable; retaining QLI: %s", exc
+        )
         return None
     logger.info("C1 candidate source using paged DeepGEMM and DeepSelect")
     return (*ops, block_max)
@@ -93,7 +99,8 @@ def c1_candidate_topk(
     logits = score_index_pages(score, q, scales, weights, packed_cache, page_size, plan)
     lengths = plan.rows.lengths.view(-1)
     token_ids = select_logical_topk(select, logits, lengths, token_topk)
-    block_logits, block_counts = block_max(logits, lengths, block_size)
+    block_logits, block_counts, selected_counts = block_max(
+        logits, lengths, block_size, candidate_topk
+    )
     block_ids = select_logical_topk(select, block_logits, block_counts, candidate_topk)
-    block_counts.clamp_max_(candidate_topk)
-    return token_ids, (block_ids.unsqueeze(1), block_counts.unsqueeze(1)), plan.rows
+    return token_ids, (block_ids.unsqueeze(1), selected_counts.unsqueeze(1)), plan.rows

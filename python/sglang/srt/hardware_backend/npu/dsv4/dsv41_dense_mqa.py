@@ -7,6 +7,10 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.dsv4.decode_diagnostics import (
+    decode_fast_path_enabled,
+)
 from sglang.srt.hardware_backend.npu.dsv4.dsv41_paged_mqa_metadata import (
     expand_index_page_row,
     query_owner_and_length,
@@ -53,6 +57,44 @@ def _prepare_dense_rows(
     )
 
 
+@triton.jit(
+    do_not_specialize=["requests", "page_cols", "page_stride", "page_col_stride"]
+)
+def _prepare_dense_rows_parallel(
+    final_lens,
+    cu_query_lens,
+    pages,
+    row_lens,
+    row_requests,
+    row_pages,
+    requests,
+    page_cols,
+    page_stride,
+    page_col_stride,
+    COMPRESS_RATIO: tl.constexpr,
+    PAGE_TILE: tl.constexpr,
+    PAGE_SPLITS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    shard = tl.program_id(1)
+    owner, live, visible = query_owner_and_length(
+        row, final_lens, cu_query_lens, requests
+    )
+    # A single writer per scalar keeps graph padding's sentinel owner and
+    # causal bounds identical to the serial path, including zero-width tables.
+    tl.store(row_lens + row, visible // COMPRESS_RATIO, shard == 0)
+    tl.store(row_requests + row, owner, shard == 0)
+    offsets = tl.arange(0, PAGE_TILE)
+    for tile in range(tl.cdiv(page_cols, PAGE_TILE * PAGE_SPLITS)):
+        col = (tile * PAGE_SPLITS + shard) * PAGE_TILE + offsets
+        page = tl.load(
+            pages + owner * page_stride + col * page_col_stride,
+            live & (col < page_cols),
+            0,
+        )
+        tl.store(row_pages + row * page_cols + col, page, col < page_cols)
+
+
 class PagedMqaRows(NamedTuple):
     """Per-query causal lengths, request IDs and physical KV page rows."""
 
@@ -79,7 +121,20 @@ def prepare_dense_rows(
     owners = final_lens.new_empty(rows, dtype=torch.int32)
     tables = final_lens.new_empty((rows, pages), dtype=torch.int32)
     if rows:
-        _prepare_dense_rows[(rows,)](
+        parallel = decode_fast_path_enabled(
+            envs.SGLANG_OPT_NPU_DSV41_DENSE_MQA_PARALLEL_ROWS
+        )
+        # Bound the number of programs rather than launching one for every
+        # 1K page tile. At 32 verify queries this uses two independent shards
+        # per row; each loop moves 1K entries instead of 256 serial entries.
+        page_tile = 1024
+        page_splits = max(1, min(triton.cdiv(pages, page_tile), 64 // rows))
+        kernel = _prepare_dense_rows_parallel if parallel else _prepare_dense_rows
+        grid = (rows, page_splits) if parallel else (rows,)
+        tile_args = (
+            {"PAGE_TILE": page_tile, "PAGE_SPLITS": page_splits} if parallel else {}
+        )
+        kernel[grid](
             final_lens,
             cu_query_lens,
             page_table,
@@ -92,6 +147,7 @@ def prepare_dense_rows(
             page_table.stride(1),
             compress_ratio,
             num_warps=1,
+            **tile_args,
         )
     return PagedMqaRows(lengths, owners, tables)
 

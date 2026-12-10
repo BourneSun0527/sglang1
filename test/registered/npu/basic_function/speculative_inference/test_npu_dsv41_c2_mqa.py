@@ -9,6 +9,9 @@ from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
     DeepseekV4AscendAttnBackend,
 )
 from sglang.srt.hardware_backend.npu.dsv4 import dsv41_c2_mqa
+from sglang.srt.hardware_backend.npu.dsv4.decode_diagnostics import (
+    decode_fast_path_enabled,
+)
 from sglang.srt.hardware_backend.npu.dsv4.dsv41_c2_mqa import (
     c2_decode_topk,
     c2_mqa_ops,
@@ -19,7 +22,6 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv41_dense_mqa import (
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.test.ci.ci_register import register_npu_ci
-
 
 register_npu_ci(est_time=10, suite="extra-a-test-npu")
 
@@ -69,13 +71,19 @@ def test_c2_waits_for_verify_page_table_before_scoring(monkeypatch, side_metadat
         backend, layer, None, None, None, None, batch
     )
 
-    expected = ["query", "index_ready", "score"] if side_metadata else ["query", "score"]
+    expected = (
+        ["query", "index_ready", "score"] if side_metadata else ["query", "score"]
+    )
     assert calls == expected
     assert metadata.c2_topk_indices is topk
 
 
 @pytest.mark.parametrize("ratio", (1, 2))
-def test_dense_mqa_bounds_update_per_verify_row_on_graph_replay(ratio):
+@pytest.mark.parametrize("parallel", (False, True))
+@pytest.mark.parametrize("page_cols", (2, 1025, 8193))
+def test_dense_mqa_bounds_update_per_verify_row_on_graph_replay(
+    ratio, parallel, page_cols
+):
     if not is_npu_arch35():
         pytest.skip("requires Ascend 950")
 
@@ -83,10 +91,17 @@ def test_dense_mqa_bounds_update_per_verify_row_on_graph_replay(ratio):
     # request two. Two additional rows belong only to the graph bucket.
     lengths = torch.tensor([131, 0, 129], dtype=torch.int32, device="npu")
     cu_query_lens = torch.tensor([0, 4, 4, 6], dtype=torch.int32, device="npu")
-    pages = torch.tensor([[2, 1], [7, 5], [4, 0]], dtype=torch.int32, device="npu")
+    stride = 2 * page_cols + 7
+    backing = torch.arange(3 * stride, dtype=torch.int32, device="npu")
+    pages = backing.as_strided((3, page_cols), (stride, 2))
 
     def build():
-        return prepare_dense_rows(lengths, cu_query_lens, pages, 8, ratio)
+        decode_fast_path_enabled.cache_clear()
+        with envs.SGLANG_OPT_NPU_DSV41_DENSE_MQA_PARALLEL_ROWS.override(parallel):
+            try:
+                return prepare_dense_rows(lengths, cu_query_lens, pages, 8, ratio)
+            finally:
+                decode_fast_path_enabled.cache_clear()
 
     build()
     torch.npu.synchronize()
@@ -99,13 +114,36 @@ def test_dense_mqa_bounds_update_per_verify_row_on_graph_replay(ratio):
         length // ratio for length in (128, 129, 130, 131, 128, 129, 0, 0)
     ]
     assert requests.cpu().tolist() == [0, 0, 0, 0, 2, 2, 3, 3]
-    assert page_table.cpu().tolist() == [[2, 1]] * 4 + [[4, 0]] * 2 + [[0, 0]] * 2
+    expected_pages = torch.cat(
+        (
+            pages[0:1].expand(4, -1),
+            pages[2:3].expand(2, -1),
+            pages.new_zeros(2, page_cols),
+        )
+    )
+    torch.testing.assert_close(page_table, expected_pages)
 
     lengths.copy_(torch.tensor([128, 0, 132], dtype=torch.int32, device="npu"))
+    pages.add_(1)
     graph.replay()
     assert bounds.cpu().flatten().tolist() == [
         length // ratio for length in (125, 126, 127, 128, 131, 132, 0, 0)
     ]
+    torch.testing.assert_close(page_table[:6], expected_pages[:6] + 1)
+    assert (page_table[6:] == 0).all()
+
+    # The graph's previously padded rows become live, while request zero
+    # becomes empty. Neither the owner nor any page tile may stay stale.
+    lengths.copy_(torch.tensor([0, 130, 132], dtype=torch.int32, device="npu"))
+    cu_query_lens.copy_(torch.tensor([0, 0, 4, 8], dtype=torch.int32, device="npu"))
+    graph.replay()
+    assert bounds.cpu().flatten().tolist() == [
+        length // ratio for length in (127, 128, 129, 130, 129, 130, 131, 132)
+    ]
+    assert requests.cpu().tolist() == [1] * 4 + [2] * 4
+    torch.testing.assert_close(
+        page_table, torch.cat((pages[1:2].expand(4, -1), pages[2:3].expand(4, -1)))
+    )
 
 
 def test_c2_mqa_rebuilds_plan_after_warmup():
@@ -172,9 +210,21 @@ def test_c2_mqa_topk_respects_causal_bounds_at_score_ties():
     )
     final_lengths = torch.tensor([132], dtype=torch.int32, device="npu")
     with forward_context(ForwardContext(attn_backend=None)):
-        selected = c2_decode_topk(
-            SimpleNamespace(), metadata, q, q_scales, weights, packed, 64, final_lengths, 4
-        ).cpu().long()
+        selected = (
+            c2_decode_topk(
+                SimpleNamespace(),
+                metadata,
+                q,
+                q_scales,
+                weights,
+                packed,
+                64,
+                final_lengths,
+                4,
+            )
+            .cpu()
+            .long()
+        )
 
     score_bands = torch.ones(128)
     score_bands[[2, 5, 42]] = 2
@@ -185,4 +235,6 @@ def test_c2_mqa_topk_respects_causal_bounds_at_score_ties():
         # The tied IDs may differ from native QLI, but the chosen score
         # multiset, the causal range and the logical page order must agree.
         expected = score_bands[:visible].topk(4).values
-        torch.testing.assert_close(score_bands[ids].sort(descending=True).values, expected)
+        torch.testing.assert_close(
+            score_bands[ids].sort(descending=True).values, expected
+        )
