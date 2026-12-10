@@ -6378,6 +6378,42 @@ class DeepseekV4AscendAttnBackend(
             and getattr(fm, "dsv41_live_mask_buf", None) is not None
         )
 
+    def _try_refresh_swa_only_draft_metadata(self, forward_batch) -> bool:
+        """Derive live/final lengths in the existing physical-slot kernel.
+
+        The SWA-only draft has no consumers of the temporary live/final tensors.
+        A failed eager launch returns False so the caller rebuilds the ordinary
+        padded replay context before fallback; raw lengths never escape here.
+        """
+        if not (
+            self._draft_uses_528b
+            and self._dsv4_is_v41_model
+            and not self._dsv4_has_low_ratio
+            and not self._dsv4_has_c4
+            and not self._dsv4_has_c128
+        ):
+            return False
+        graph_mode = forward_batch.forward_mode
+        runtime_mode = getattr(forward_batch, "actual_forward_mode", None) or graph_mode
+        bs = forward_batch.batch_size
+        ctx = SimpleNamespace(
+            forward_batch=forward_batch,
+            fm=self.forward_metadata,
+            bs=bs,
+            raw_bs=bs - int(getattr(forward_batch, "num_padding", 0) or 0),
+            graph_mode=graph_mode,
+            is_idle_replay=runtime_mode.is_idle(),
+            ragged_layout=self._dspark_ragged_verify_layout(forward_batch),
+            tokens_per_bs=self._dsv4_graph_tokens_per_req,
+            v4=None,
+            live_seq_lens=forward_batch.seq_lens,
+            final_seq_lens=None,
+        )
+        if not self._draft_metadata_glue_enabled(ctx):
+            return False
+        ctx.fm.dsv41_draft_glue_filled = False
+        return self._refresh_draft_metadata_glue(ctx)
+
     def _refresh_swa_only_draft_metadata(self, ctx) -> None:
         from sglang.srt.hardware_backend.npu.dsv4.draft_swa_indices import (
             DraftSWAReplay,
@@ -6602,6 +6638,8 @@ class DeepseekV4AscendAttnBackend(
         if in_capture and not getattr(
             self.forward_metadata, "dsv41_verify_metadata_out_of_graph", False
         ):
+            return
+        if self._try_refresh_swa_only_draft_metadata(forward_batch):
             return
         ctx = self._build_dsv4_graph_replay_ctx(forward_batch)
         self._refresh_dsv4_graph_replay(ctx)
