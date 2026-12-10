@@ -2313,6 +2313,42 @@ class Engram(nn.Module):
         self.q_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
         self._weight_fused: Optional[torch.Tensor] = None
+        self._npu_fp8_wkv = False
+        if is_npu():
+            from sglang.srt.hardware_backend.npu.dsv4.gemm import projection_enabled
+
+            self._npu_fp8_wkv = projection_enabled(config, projection="engram")
+
+    def setup_npu_wkv(self) -> None:
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import prepare_fp8_projection
+
+        self.wkv._npu_deepgemm_weight = (
+            prepare_fp8_projection(
+                self.wkv,
+                input_size=self.wkv.input_size,
+                output_size=self.wkv.output_size,
+            )
+            if self._npu_fp8_wkv
+            else None
+        )
+        if self._npu_fp8_wkv:
+            if self.wkv._npu_deepgemm_weight is None:
+                logger.warning(
+                    "Engram WKV DeepGEMM unsupported weight layout: shape=%s dtype=%s",
+                    tuple(self.wkv.weight.shape),
+                    self.wkv.weight.dtype,
+                )
+            else:
+                logger.info(
+                    "Engram WKV DeepGEMM enabled: N=%s K=%s",
+                    self.wkv.output_size,
+                    self.wkv.input_size,
+                )
+
+    def project_wkv(self, rows: torch.Tensor) -> torch.Tensor:
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import apply_fp8_projection
+
+        return apply_fp8_projection(self.wkv, rows)[0]
 
     def fused_gate_weight(self) -> torch.Tensor:
         """``q_weight * k_weight`` in fp32, computed once after weight load.
@@ -2374,7 +2410,7 @@ class Engram(nn.Module):
             # Nothing to gate, and the MXFP8 quantize behind wkv rejects an
             # empty M.
             return x
-        kv, _ = self.wkv(emb.flatten(-2))
+        kv = self.project_wkv(emb.flatten(-2))
         image_ids = input_ids if self.image_token_id is not None else None
         return engram_gate(
             x,
