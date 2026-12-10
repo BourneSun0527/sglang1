@@ -4,8 +4,9 @@
 
 Verifies the single fused Triton kernel reproduces the
 ``_make_round_robin_expert_ids`` reference exactly (incl. the per-layer offset),
-writes uniform ``1/k`` weights, and that the uniform path is structurally
-balanced. GPU-only (skips without CUDA).
+writes uniform ``1/k`` weights, that the uniform path is structurally
+balanced, and that grouping tokens per program (``tokens_per_block``) leaves
+the result unchanged. Runs on CUDA or Ascend NPU and skips without either.
 
 Run:
     python -m pytest test/manual/layers/moe/test_simulate_balanced_routing.py -v
@@ -18,10 +19,12 @@ import torch
 from parameterized import parameterized
 
 from sglang.srt.layers.moe.topk import _simulate_balanced_routing
+from sglang.srt.utils import is_npu
 from sglang.test.test_utils import CustomTestCase
 
 E = 256  # num_experts
 K = 8  # top-k
+DEVICE = "npu" if is_npu() else "cuda"
 
 
 def _make_round_robin_expert_ids(
@@ -46,7 +49,7 @@ def _make_round_robin_expert_ids(
 
 
 def _alloc(
-    num_tokens: int, k: int, device: str = "cuda"
+    num_tokens: int, k: int, device: str = DEVICE
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     # Pre-filled with junk so the test fails if the kernel doesn't overwrite.
     ids = torch.full((num_tokens, k), -7, dtype=torch.int32, device=device)
@@ -56,8 +59,9 @@ def _alloc(
 
 class TestSimulateBalancedRouting(CustomTestCase):
     def setUp(self) -> None:
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA required")
+        super().setUp()
+        if not torch.get_device_module(DEVICE).is_available():
+            self.skipTest("CUDA or Ascend NPU required")
 
     # round-robin output must equal the reference exactly, for several layer
     # offsets and both a power-of-2 and a non-power-of-2 top-k (BLOCK_K masking).
@@ -76,7 +80,7 @@ class TestSimulateBalancedRouting(CustomTestCase):
         ids, weights = _alloc(T, k)
         _simulate_balanced_routing(ids, weights, E, random=False, layer_id=layer_id)
         ref = _make_round_robin_expert_ids(
-            T, k, E, device="cuda", dtype=torch.int32, layer_id=layer_id
+            T, k, E, device=DEVICE, dtype=torch.int32, layer_id=layer_id
         )
         self.assertTrue(torch.equal(ids, ref))
         torch.testing.assert_close(weights, torch.full_like(weights, 1.0 / k))
@@ -101,6 +105,85 @@ class TestSimulateBalancedRouting(CustomTestCase):
         # offset + j*step spreads the k experts out -> k distinct per row
         for row in ids[:64]:
             self.assertEqual(row.unique().numel(), K)
+
+    @parameterized.expand([("b2", 2), ("b4", 4), ("b32", 32), ("b128", 128)])
+    def test_tokens_per_block_matches_one_token_per_block(
+        self, _name: str, tokens_per_block: int
+    ) -> None:
+        # Grouping tokens per program is a launch change only: the same ids and
+        # weights for round-robin and uniform, on every shard, past a padded
+        # tail. T is not a multiple of the larger groups.
+        T = 100
+        bound = torch.tensor([T - 5], device=DEVICE)
+        for random in (False, True):
+            for layer_id, num_ranks, shard, shards in (
+                (0, 1, 0, 1),
+                (3, 16, 0, 1),
+                (None, 16, 1, 4),
+            ):
+                with self.subTest(
+                    random=random,
+                    layer=layer_id,
+                    ranks=num_ranks,
+                    shard=shard,
+                    shards=shards,
+                ):
+                    outputs = []
+                    for tokens_per_program in (1, tokens_per_block):
+                        ids, weights = _alloc(T, K)
+                        _simulate_balanced_routing(
+                            ids,
+                            weights,
+                            E,
+                            random=random,
+                            num_ranks=num_ranks,
+                            layer_id=layer_id,
+                            token_shard_rank=shard,
+                            num_token_shards=shards,
+                            seed=17,
+                            num_token_non_padded=bound,
+                            weight_scale=2.5,
+                            tokens_per_block=tokens_per_program,
+                        )
+                        outputs.append((ids, weights))
+                    (ids, weights), (ref_ids, ref_weights) = outputs
+                    self.assertTrue(torch.equal(ids, ref_ids))
+                    torch.testing.assert_close(weights, ref_weights)
+
+    @parameterized.expand([("b32", 32), ("b128", 128)])
+    def test_tokens_per_block_matches_with_physical_map(
+        self, _name: str, tokens_per_block: int
+    ) -> None:
+        # The EPLB replica pick (map, per-expert replica count, EP rank) gives
+        # the same physical ids however the tokens are grouped.
+        T, dup, ep_rank = 77, 2, 3
+        to_physical_map = torch.arange(E * dup, dtype=torch.int32, device=DEVICE)
+        to_physical_map = to_physical_map.reshape(E, dup)
+        logical_count = torch.randint(
+            1, dup + 1, (E,), dtype=torch.int32, device=DEVICE
+        )
+        bound = torch.tensor([T - 7], device=DEVICE)
+        outputs = []
+        for tokens_per_program in (1, tokens_per_block):
+            ids, weights = _alloc(T, K)
+            _simulate_balanced_routing(
+                ids,
+                weights,
+                E,
+                random=False,
+                num_ranks=16,
+                layer_id=5,
+                num_token_non_padded=bound,
+                to_physical_map=to_physical_map,
+                logical_count=logical_count,
+                ep_rank=ep_rank,
+                tokens_per_block=tokens_per_program,
+            )
+            outputs.append((ids, weights))
+        (ids, weights), (ref_ids, ref_weights) = outputs
+        self.assertTrue(torch.equal(ids, ref_ids))
+        torch.testing.assert_close(weights, ref_weights)
+        self.assertTrue(torch.equal(ids[T - 7 :], torch.full_like(ids[T - 7 :], -1)))
 
     @parameterized.expand([("dp2", 2), ("dp4", 4)])
     def test_uniform_interleaved_dp_assignments_match_dp1(

@@ -1,6 +1,7 @@
 import functools
 import logging
 import sys
+from contextlib import contextmanager
 from enum import IntEnum
 from inspect import signature
 from typing import TYPE_CHECKING, Callable, Optional
@@ -585,6 +586,45 @@ def set_routed_stream(stream):
     routed_stream = stream
     # TODO LKL: set stream limit has impact on precision
     # torch.npu.set_stream_limit(routed_stream, 16, 32)
+    # stream_core_limit below scopes such a cap to the kernels of one block.
+
+
+def _stream_limit_of(limit) -> tuple[int, int]:
+    """Read both dimensions; never silently discard an unknown getter result."""
+    fields = {str(key).lower(): value for key, value in dict(limit).items()}
+    cube = next((v for k, v in fields.items() if "cube" in k or "aic" in k), None)
+    vector = next((v for k, v in fields.items() if "vector" in k or "aiv" in k), None)
+    if cube is None or vector is None:
+        raise RuntimeError(f"Unrecognized get_stream_limit result: {limit!r}")
+    return int(cube), int(vector)
+
+
+@contextmanager
+def stream_core_limit(stream, cube_num: int, vector_num: int):
+    """Cap the cores kernels launched on ``stream`` may take, then restore.
+
+    The cap is stream state that every later launch on the stream inherits, so
+    a stream shared with other work gets its own limit back before this
+    returns, including a setter that fails after changing just one dimension.
+    A -1 argument leaves that dimension unchanged, as in torch_npu.
+    """
+    getter = getattr(torch.npu, "get_stream_limit", None)
+    if getter is None:
+        raise RuntimeError("Scoped core limits require torch.npu.get_stream_limit")
+    cube_before, vector_before = _stream_limit_of(getter(stream))
+    reset_before_restore = cube_before == -1 or vector_before == -1
+    resetter = getattr(torch.npu, "reset_stream_limit", None)
+    if reset_before_restore and resetter is None:
+        raise RuntimeError("Restoring default core limits requires reset_stream_limit")
+    try:
+        torch.npu.set_stream_limit(stream, cube_num, vector_num)
+        yield stream
+    finally:
+        # set_stream_limit(-1, -1) is a no-op, not a reset to inherited limits.
+        if reset_before_restore:
+            resetter(stream)
+        if cube_before != -1 or vector_before != -1:
+            torch.npu.set_stream_limit(stream, cube_before, vector_before)
 
 
 def wait_share_stream():
