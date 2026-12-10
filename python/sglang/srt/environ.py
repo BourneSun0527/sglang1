@@ -1773,6 +1773,7 @@ class Envs:
     # residency margin so every cluster can launch beside other streams.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
+    SGLANG_OPT_DEEPGEMM_MEGA_GATE_ROUND_ROBIN = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_DECODE_SHARED_EXPERT = EnvBool(False)
     SGLANG_NPU_DSPARK_ENTRY_HC_PRE_IMPL = EnvStr("")
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
