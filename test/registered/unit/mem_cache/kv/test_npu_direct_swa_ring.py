@@ -52,12 +52,12 @@ def make_window(capacity=256, *, dtype=torch.uint8, mode=WindowAddressMode.STAGE
     )
 
 
-def make_controller(window, *, ring_supported=True):
+def make_controller(window, *, ring_supported=True, device=None):
     return NPURequestWindowController(
         window=window,
         page_size=window.page_size,
         sliding_window=128,
-        device=window.tags.device,
+        device=window.tags.device if device is None else device,
         graph_metadata=lambda: {"swa_page_table": torch.empty(3, 2)},
         graph_tokens_per_req=4,
         ring_supported=ring_supported,
@@ -71,7 +71,7 @@ def _batch(*, decode, width, slots, first, live):
             is_decode=lambda: decode, is_target_verify=lambda: not decode
         ),
         req_pool_indices=torch.tensor(slots),
-        positions=(torch.tensor(first)[:, None] + torch.arange(width)).flatten(),
+        positions=(torch.tensor(first).reshape(-1, 1) + torch.arange(width)).flatten(),
         out_cache_loc=torch.tensor([128] * live + [0] * (len(slots) * width - live)),
     )
 
@@ -81,7 +81,7 @@ class TestNPUDirectSWARing(unittest.TestCase):
         control = make_window()
         direct = make_window(mode=WindowAddressMode.RING)
         original = make_controller(control)
-        candidate = make_controller(direct)
+        candidate = make_controller(direct, device="cpu")
         self.assertIs(candidate.address_mode, WindowAddressMode.RING)
         mode = SimpleNamespace(is_decode=lambda: False, is_target_verify=lambda: True)
         offsets = torch.arange(4)

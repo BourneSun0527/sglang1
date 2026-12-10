@@ -2932,6 +2932,63 @@ class LowRatioCompressAscendBackendMixin:
             lens = torch.where(live_mask, lens, torch.zeros_like(lens))
         dst.copy_(lens.to(torch.int32).view(-1, 1))
 
+    def _try_dsv41_fuse_verify_window_lengths(
+        self, forward_batch: ForwardBatch
+    ) -> bool:
+        fm = self.forward_metadata
+        layout = getattr(fm, "request_window_layout", None)
+        if (
+            layout is None
+            or getattr(fm, "dsv41_win_sparse_indices", None) is None
+            or not getattr(fm, "dsv41_verify_metadata_in_graph", False)
+            or not forward_batch.forward_mode.is_target_verify()
+            or getattr(fm, "dsv41_draft_glue_filled", False)
+            or not envs.SGLANG_OPT_DSV41_PRE_LAYER0.get()
+            or not envs.SGLANG_OPT_DSV41_FUSED_WINDOW_LENGTHS.get()
+        ):
+            return False
+        positions = forward_batch.positions.reshape(-1)
+        rows = positions.numel()
+        live = getattr(fm, "dsv41_live_mask_buf", None)
+        query_rows = self._dsv41_query_row_count(forward_batch)
+        if (
+            positions.device.type != "npu"
+            or rows == 0
+            or layout.indices.shape[0] != rows
+            or (query_rows is not None and query_rows != rows)
+            or live is None
+            or live.numel() != rows
+            or getattr(fm, "dsv41_cp_live_mask", None) is not None
+        ):
+            return False
+        win_lengths = fm.dsv41_win_topk_length
+        cmp_lengths = {
+            ratio: getattr(fm, f"dsv41_cmp_topk_length_c{ratio}", None)
+            for ratio in self._dsv41_low_ratios()
+        }
+        if win_lengths is None or any(
+            length is None or length.numel() != rows or not length.is_contiguous()
+            for length in (win_lengths, *cmp_lengths.values())
+        ):
+            return False
+        from sglang.srt.hardware_backend.npu.dsv4.dsv41_pre_layer0_triton import (
+            fill_window_and_cmp_lengths_npu,
+        )
+
+        # The request-window layout owns the physical SWA indices. Only mask
+        # its stored lengths and derive the compressed lengths from positions.
+        fill_window_and_cmp_lengths_npu(
+            positions=positions,
+            live_mask=live,
+            floor=None,
+            win_indices=None,
+            win_lengths=win_lengths,
+            cmp_lengths_by_ratio=cmp_lengths,
+            index_topk=int(self._dsv4_index_topk),
+            emit_unclamped=False,
+        )
+        return True
+
     def _dsv41_attention_kernel_metadata(self, forward_batch: ForwardBatch) -> dict:
         """Prepare per-row geometry and dispatch tables for the active attention ABI."""
         fm = self.forward_metadata
@@ -2956,9 +3013,10 @@ class LowRatioCompressAscendBackendMixin:
                 out[key] = metadata
             return out
         if self.use_dsv41_flashmla:
-            self._dsv41_window_indices(forward_batch)
-            for ratio in self._dsv41_low_ratios():
-                self._dsv41_cmp_topk_length(forward_batch, ratio)
+            if not self._try_dsv41_fuse_verify_window_lengths(forward_batch):
+                self._dsv41_window_indices(forward_batch)
+                for ratio in self._dsv41_low_ratios():
+                    self._dsv41_cmp_topk_length(forward_batch, ratio)
             return {}
         positions = forward_batch.positions.reshape(-1)
         rows = positions.numel()

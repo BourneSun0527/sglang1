@@ -530,8 +530,9 @@ class NPURequestWindow(RequestWindow):
             else live.reshape(-1).to(torch.bool)
         )
         # The block's first query may see at most W-1 preceding rows; later
-        # queries add their own row, so the floor is per request, not per row.
-        floor = (pos[geometry.first] - (window - 1)).clamp_min(0)[geometry.owner]
+        # queries add their own row. geometry.first already maps each query
+        # to the first row of its request.
+        floor = (pos[geometry.first] - (window - 1)).clamp_min(0)
         lengths = torch.where(active, (pos - floor + 1).clamp(0, window), 0)
         ring_base = row_req * self.capacity
         offset = pos.remainder(self.capacity)

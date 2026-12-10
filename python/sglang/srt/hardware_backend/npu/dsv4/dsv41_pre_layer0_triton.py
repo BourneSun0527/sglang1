@@ -100,6 +100,7 @@ def _fill_window_and_cmp_lengths_npu_kernel(
     BLOCK_R: tl.constexpr,
     HAS_LIVE: tl.constexpr,
     HAS_FLOOR: tl.constexpr,
+    WRITE_WINDOW_INDICES: tl.constexpr,
     WRITE_C1: tl.constexpr,
     WRITE_C2: tl.constexpr,
     WRITE_RAW: tl.constexpr,
@@ -108,29 +109,34 @@ def _fill_window_and_cmp_lengths_npu_kernel(
     rmask = rows < num_rows
     p = tl.load(pos_ptr + rows, mask=rmask, other=0).to(tl.int64)
 
-    valid_len = tl.minimum(p + 1, TOPK)
-    window_start = p - valid_len + 1
-    if HAS_FLOOR:
-        fl = tl.load(floor_ptr + rows, mask=rmask, other=0).to(tl.int64)
-        window_start = tl.maximum(window_start, fl)
-        valid_len = tl.maximum(p - window_start + 1, 0)
+    if WRITE_WINDOW_INDICES:
+        valid_len = tl.minimum(p + 1, TOPK)
+        window_start = p - valid_len + 1
+        if HAS_FLOOR:
+            fl = tl.load(floor_ptr + rows, mask=rmask, other=0).to(tl.int64)
+            window_start = tl.maximum(window_start, fl)
+            valid_len = tl.maximum(p - window_start + 1, 0)
+
+    else:
+        valid_len = tl.load(win_len_ptr + rows, mask=rmask, other=0).to(tl.int64)
 
     zero64 = tl.zeros((BLOCK_R,), tl.int64)
     if HAS_LIVE:
         live = tl.load(live_ptr + rows, mask=rmask, other=0) != 0
         valid_len = tl.where(live, valid_len, zero64)
 
-    offs = tl.arange(0, TOPK_PAD)
-    cmask = offs < TOPK
-    ids = (window_start[:, None] + offs[None, :]).to(tl.int32)
-    valid_2d = offs[None, :] < valid_len[:, None]
-    neg1_2d = tl.zeros((BLOCK_R, TOPK_PAD), tl.int32) - 1
-    out_ids = tl.where(valid_2d, ids, neg1_2d)
-    tl.store(
-        win_idx_ptr + rows[:, None] * TOPK + offs[None, :],
-        out_ids,
-        mask=rmask[:, None] & cmask[None, :],
-    )
+    if WRITE_WINDOW_INDICES:
+        offs = tl.arange(0, TOPK_PAD)
+        cmask = offs < TOPK
+        ids = (window_start[:, None] + offs[None, :]).to(tl.int32)
+        valid_2d = offs[None, :] < valid_len[:, None]
+        neg1_2d = tl.zeros((BLOCK_R, TOPK_PAD), tl.int32) - 1
+        out_ids = tl.where(valid_2d, ids, neg1_2d)
+        tl.store(
+            win_idx_ptr + rows[:, None] * TOPK + offs[None, :],
+            out_ids,
+            mask=rmask[:, None] & cmask[None, :],
+        )
     tl.store(win_len_ptr + rows, valid_len.to(tl.int32), mask=rmask)
 
     topk64 = zero64 + index_topk
@@ -158,13 +164,16 @@ def fill_window_and_cmp_lengths_npu(
     positions: torch.Tensor,
     live_mask: Optional[torch.Tensor],
     floor: Optional[torch.Tensor],
-    win_indices: torch.Tensor,
+    win_indices: Optional[torch.Tensor],
     win_lengths: torch.Tensor,
     cmp_lengths_by_ratio: Dict[int, torch.Tensor],
     index_topk: int,
     emit_unclamped: bool = True,
 ) -> Dict[int, torch.Tensor]:
     """Fill window ``(indices, lengths)`` and per-ratio compressed lengths in 1 launch.
+
+    When ``win_indices`` is None, mask the existing request-window lengths in
+    place without generating physical indices.
 
     Returns ``{ratio: unclamped_lens_1d_i32}`` when ``emit_unclamped`` is True so
     DeepInfer's ``_prefill_plan`` can reuse ``compress_lens`` with zero device ops.
@@ -173,7 +182,7 @@ def fill_window_and_cmp_lengths_npu(
     if not pos_1d.is_contiguous():
         pos_1d = pos_1d.contiguous()
     t = int(pos_1d.numel())
-    topk = int(win_indices.shape[-1])
+    topk = int(win_indices.shape[-1]) if win_indices is not None else 0
     device = pos_1d.device
 
     write_c1 = 1 in cmp_lengths_by_ratio
@@ -214,7 +223,7 @@ def fill_window_and_cmp_lengths_npu(
         pos_1d,
         live_1d if live_1d is not None else dummy,
         floor_1d if floor_1d is not None else dummy,
-        win_indices.view(t, topk),
+        win_indices.view(t, topk) if win_indices is not None else dummy,
         win_lengths.view(t),
         cmp_c1,
         raw_c1,
@@ -227,6 +236,7 @@ def fill_window_and_cmp_lengths_npu(
         BLOCK_R=block_r,
         HAS_LIVE=live_1d is not None,
         HAS_FLOOR=floor_1d is not None,
+        WRITE_WINDOW_INDICES=win_indices is not None,
         WRITE_C1=write_c1,
         WRITE_C2=write_c2,
         WRITE_RAW=emit_unclamped,
