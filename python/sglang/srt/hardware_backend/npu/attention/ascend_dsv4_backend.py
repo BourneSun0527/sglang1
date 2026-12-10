@@ -1977,10 +1977,11 @@ class LowRatioCompressAscendBackendMixin:
     # Replaces the fused ds41 compressor op with one packed | gate | kv |
     # bf16->fp32 DeepGEMM plus a tilelang state-ring kernel: the decode
     # profile shows the fused op's internal projection and pooling cost more
-    # main-stream time than the split pair. All inputs are step-level (the
-    # request bank table and the per-token final lengths), so aclgraph
-    # replays refresh two small per-token rows instead of re-deriving them
-    # per layer.
+    # main-stream time than the split pair. Every kernel input is
+    # step-level (the request bank table, window starts and live flags), so
+    # eager forwards read the forward-metadata tables directly and aclgraph
+    # replays refresh the very same tensors in place — no per-token rows,
+    # no host-side expansion or compaction per layer.
 
     def _dsv41_split_low_ratio_compress(self, layer, x, forward_batch, state_pool):
         """Split ratio-2 compression: one packed | gate | kv | bf16->fp32
@@ -2002,18 +2003,23 @@ class LowRatioCompressAscendBackendMixin:
         tokens = x.reshape(-1, x.shape[-1])
         if tokens.shape[0] == 0:
             return None
-        indices = self._dsv41_split_compress_indices(forward_batch)
-        if indices is None:
+        rows = self._dsv41_split_compress_rows(forward_batch)
+        if rows is None:
             return None
-        block_idx, ctx_lens, tokens_per_req, out_loc = indices
+        banks, start_pos, seqused, tokens_per_req = rows
         try:
             import deep_gemm
             from sglang.srt.hardware_backend.npu.dsv4.dsv41_compress_state import (
                 compress_and_update_state_decode,
             )
-        except Exception:
+        except ImportError as e:
             # tilelang / deep_gemm unavailable on this build: permanent
             # fallback to the fused op.
+            logger.warning(
+                "DSV4.1 split compressor disabled (%s); keeping the fused "
+                "ds41 op.",
+                e,
+            )
             self._dsv41_split_compress_broken = True
             return None
         compressor = layer.compressor
@@ -2036,183 +2042,48 @@ class LowRatioCompressAscendBackendMixin:
         )
         deep_gemm.bf16_gemm_nt(tokens, weight, out[:, : 2 * dim])
         score, latent = out[:, : 2 * dim].chunk(2, dim=-1)
-        kv = compress_and_update_state_decode(
+        # The kernel compacts the kept block-end rows of live requests to
+        # the fused op's min(n, n // ratio + bs) row contract itself, so the
+        # unfused tail and the fused-tail gate stay row-aligned with the
+        # ratio metadata without any host-side packing.
+        return compress_and_update_state_decode(
             score,
             latent,
             state_pool.state_cache_3d,
-            block_idx,
-            ctx_lens,
-            max_seqlen_q=tokens_per_req,
+            banks,
+            start_pos,
+            seqused,
+            tokens_per_req=tokens_per_req,
+            batch_size=int(banks.numel()),
             compress_ratio=2,
         )
-        # The tilelang kernel returns one row per query token (zero rows for
-        # tokens that do not end a compress block), but the tail metadata
-        # (positions_cmp_padding_c2 / c2_loc) and the pool writer use the
-        # fused op's min(n, n // ratio + bs) row contract. Compact back to
-        # that layout so the unfused tail and the fused-tail gate both stay
-        # row-aligned.
-        return self._compact_split_compress_rows(
-            kv,
-            (ctx_lens - 1).to(torch.int64),
-            out_loc,
-            int(forward_batch.batch_size),
-        )
 
-    def _compact_split_compress_rows(
-        self, kv: torch.Tensor, positions: torch.Tensor, out_loc: torch.Tensor, bs: int
-    ) -> torch.Tensor:
-        """Compact the split compressor's per-token rows to the pad-row
-        contract the ratio metadata (and every tail consumer) uses.
+    def _dsv41_split_compress_rows(self, forward_batch):
+        """Request-level rows (banks, start_pos, seqused) plus the uniform
+        window width for the split compressor.
 
-        The keep predicate mirrors ``_dsv41_ratio_row_values`` (position
-        ends a compress block and the token's full slot is writable), so the
-        compacted rows stay 1:1 aligned with ``positions_cmp_padding_c2``
-        and ``c2_loc`` in eager builds, aclgraph replays and verify windows
-        alike.
-        """
-        ratio = 2
-        n, dim = kv.shape
-        pad = min(n, n // ratio + bs)
-        out = torch.zeros(pad, dim, dtype=kv.dtype, device=kv.device)
-        if n == 0 or pad == 0:
-            return out
-        keep = ((positions % ratio) == (ratio - 1)) & (
-            out_loc >= int(self.page_size)
-        )
-        self._stable_compact_rows(out, kv, keep)
-        return out
-
-    def _dsv41_split_compress_indices(self, forward_batch):
-        """Per-token state-bank, final-length and full-slot rows for the
-        split compressor.
-
-        Graph buckets read the rows the replay pipeline refreshes in place;
-        eager forwards expand the request tables here. Returns None whenever
-        the token layout is not the uniform per-request one the expansion
-        assumes (ragged verify, mismatched row counts). The fourth element
-        is the per-token full-pool slot row (0 where padded) the row
-        compaction's keep predicate needs, mirroring the metadata fill.
+        These are the very tensors the fused ds41 op consumes: eager builds
+        fill them per step and aclgraph replays refresh them in place, so
+        the kernel binds the same storage in both paths. Returns None
+        whenever the token layout is not the uniform per-request one the
+        kernel expansion assumes (ragged verify, mismatched row counts).
         """
         fm = self.forward_metadata
-        block_idx = getattr(fm, "dsv41_split_block_idx", None)
-        if block_idx is not None:
-            return (
-                block_idx,
-                fm.dsv41_split_ctx_lens,
-                fm.dsv41_split_within.shape[0],
-                fm.dsv41_split_out_loc,
-            )
         banks = getattr(fm, "dsv4_cycle_state_block_table", None)
-        positions = forward_batch.positions.reshape(-1)
-        total_q = positions.numel()
-        bs = forward_batch.batch_size
-        if banks is None or total_q == 0 or total_q % bs:
+        start_pos = getattr(fm, "start_pos", None)
+        seqused = getattr(fm, "seqused", None)
+        if banks is None or start_pos is None or seqused is None:
             return None
         dspark_layout = getattr(self, "_dspark_ragged_verify_layout", None)
         if dspark_layout is not None and dspark_layout(forward_batch) is not None:
             return None
-        tokens_per_req = total_q // bs
-        # repeat_interleave instead of expand().reshape(-1): with a leading
-        # dim of 1 (bs == 1 buckets) reshape keeps a stride-0 view instead
-        # of materializing, and torch_npu rejects self-overlapping tensors
-        # as copy_ destinations and kernel inputs.
-        block_idx = banks.repeat_interleave(tokens_per_req)
-        ctx_lens = positions.to(torch.int32)
-        ctx_lens += 1
-        out_loc = forward_batch.out_cache_loc.reshape(-1).to(torch.int64)
-        if out_loc.numel() < total_q:
-            out_loc = F.pad(out_loc, (0, total_q - out_loc.numel()))
-        out_loc = out_loc[:total_q]
-        return block_idx, ctx_lens, tokens_per_req, out_loc
-
-    def _dsv41_split_compress_gates(self, forward_batch) -> bool:
-        """Shared capture-time gate: the split path only stages for uniform
-        decode / target-verify token layouts on arch35 with the env on."""
-        mode = forward_batch.forward_mode
-        if (
-            not is_npu_arch35()
-            or not envs.SGLANG_NPU_DSV41_SPLIT_COMPRESSOR.get()
-            or not (mode.is_decode() or mode.is_target_verify())
-        ):
-            return False
-        dspark_layout = getattr(self, "_dspark_ragged_verify_layout", None)
-        if dspark_layout is not None and dspark_layout(forward_batch) is not None:
-            return False
-        return True
-
-    def _prestage_dsv41_split_compress_indices(self, forward_batch) -> None:
-        """Capture-time allocation and first fill of the split compressor's
-        per-token rows; the replay pipeline refreshes them after the mode
-        rows. Declining buckets leave the attrs at None so the layer body
-        falls back to the fused ds41 op inside that graph."""
-        fm = self.forward_metadata
-        fm.dsv41_split_within = None
-        fm.dsv41_split_block_idx = None
-        fm.dsv41_split_ctx_lens = None
-        fm.dsv41_split_out_loc = None
-        if not self._dsv41_split_compress_gates(forward_batch):
-            return
-        banks = getattr(fm, "dsv4_cycle_state_block_table", None)
-        positions = forward_batch.positions.reshape(-1)
-        total_q = positions.numel()
-        bs = forward_batch.batch_size
-        if banks is None or total_q == 0 or total_q % bs:
-            return
-        tokens_per_req = total_q // bs
-        fm.dsv41_split_within = torch.arange(
-            tokens_per_req, dtype=torch.int32, device=positions.device
-        )
-        fm.dsv41_split_block_idx = banks.repeat_interleave(tokens_per_req)
-        ctx_lens = positions.to(torch.int32)
-        ctx_lens += 1
-        fm.dsv41_split_ctx_lens = ctx_lens
-        # Per-token full-slot row for the compaction's keep predicate: capture
-        # fills the padded window; replay refresh scatters the unpadded raw
-        # rows in, padding rows keep 0 exactly like the metadata fills.
-        fm.dsv41_split_out_loc = torch.zeros(
-            total_q, dtype=torch.int64, device=positions.device
-        )
-        raw_out_loc = forward_batch.out_cache_loc.reshape(-1).to(torch.int64)
-        m = min(raw_out_loc.numel(), total_q)
-        if m > 0:
-            fm.dsv41_split_out_loc[:m] = raw_out_loc[:m]
-
-    def _refresh_dsv41_split_compress_indices(self, ctx) -> None:
-        """Replay refresh of the split compressor's per-token rows: one state
-        bank, one final length and one full slot per token, derived from the
-        request scalars the cycle table and the mode rows just refreshed."""
-        fm = ctx.fm
-        within = getattr(fm, "dsv41_split_within", None)
-        if within is None:
-            return
-        banks = fm.dsv4_cycle_state_block_table
-        out_loc = getattr(fm, "dsv41_split_out_loc", None)
-        if out_loc is not None:
-            # Same padded-scatter convention as the metadata refreshes: raw
-            # (unpadded) slots in front, 0 behind, so the keep predicate's
-            # slot filter drops the padding rows.
-            out_loc.zero_()
-            raw_out_loc = ctx.forward_batch.out_cache_loc.reshape(-1).to(torch.int64)
-            m = min(raw_out_loc.numel(), out_loc.numel())
-            if m > 0:
-                out_loc[:m] = raw_out_loc[:m]
-        if within.numel() == 1:
-            # Decode: one token per request; final length = start_pos + 1.
-            fm.dsv41_split_block_idx.copy_(banks)
-            fm.dsv41_split_ctx_lens.copy_(fm.start_pos)
-            fm.dsv41_split_ctx_lens += 1
-        else:
-            # Verify: token i of a request sits at start_pos + i, so its final
-            # length is start_pos + i + 1.
-            # Broadcast copy into a [bs, w] view: the flat
-            # expand().reshape(-1) source stays a stride-0 view for bs == 1
-            # buckets, which torch_npu refuses as self-overlapping.
-            fm.dsv41_split_block_idx.view(banks.shape[0], -1).copy_(
-                banks.unsqueeze(1)
-            )
-            lens = fm.start_pos.unsqueeze(1) + within
-            lens += 1
-            fm.dsv41_split_ctx_lens.copy_(lens.reshape(-1))
+        total_q = forward_batch.positions.numel()
+        bs = int(banks.numel())
+        if total_q == 0 or bs == 0 or total_q % bs:
+            return None
+        if start_pos.numel() < bs or seqused.numel() < bs:
+            return None
+        return banks, start_pos[:bs], seqused[:bs], total_q // bs
 
     def _dsv41_use_paged_mqa(self, forward_mode, ratio: int) -> bool:
         return (
@@ -6064,32 +5935,6 @@ class DeepseekV4AscendAttnBackend(
             tail = torch.arange(dst.numel(), device=dst.device) >= kept
             dst.masked_fill_(tail, fill)
 
-    @staticmethod
-    def _stable_compact_rows(
-        dst: torch.Tensor,
-        values: torch.Tensor,
-        keep: torch.Tensor,
-    ) -> None:
-        """Row-wise variant of :meth:`_stable_compact_1d` for [n, dim] blocks.
-
-        Same scatter contract: every selected row lands at its ``cumsum - 1``
-        ordinal, rejected rows contribute zeros only, no NonZero and no
-        dynamic shapes, so it is safe to run inside a captured aclgraph.
-        """
-        n, dim = values.shape
-        dst.zero_()
-        if n == 0 or dst.numel() == 0:
-            return
-        keep = keep.reshape(-1)
-        ranks = torch.cumsum(keep.to(torch.int64), dim=0) - 1
-        in_bounds = keep & (ranks < dst.shape[0])
-        safe_ranks = ranks.clamp(min=0, max=dst.shape[0] - 1)
-        compact = values.to(dst.dtype)
-        compact = torch.where(in_bounds.unsqueeze(1), compact, torch.zeros_like(compact))
-        dst.scatter_add_(
-            0, safe_ranks.unsqueeze(1).expand(-1, dim), compact
-        )
-
     def _resolve_replay_lengths(
         self,
         forward_batch: ForwardBatch,
@@ -6986,10 +6831,6 @@ class DeepseekV4AscendAttnBackend(
         elif ctx.graph_mode.is_target_verify():
             self._refresh_graph_verify_rows(ctx)
 
-        # The split compressor's per-token rows derive from the request
-        # scalars refreshed above; expand them before the shared tail.
-        self._refresh_dsv41_split_compress_indices(ctx)
-
         # Tail refresh shared by both generations.
         self._refresh_graph_explicit_state_block_tables(ctx)
         self._refresh_graph_swa_metadata_direct(ctx)
@@ -7015,10 +6856,6 @@ class DeepseekV4AscendAttnBackend(
             metadata_key, forward_batch, in_capture
         )
         self.graph_mode = True
-        if in_capture:
-            # Allocate the split compressor's per-token rows before any layer
-            # body runs, so capture binds them by address.
-            self._prestage_dsv41_split_compress_indices(forward_batch)
         # Out-of-graph Verify has no in-graph producer. Seed the same buffers
         # as replay before the very first warmup: paged MQA already reads the
         # Index-K tables then, and their allocation is filled with -1.
