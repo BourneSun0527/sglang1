@@ -94,7 +94,8 @@ exec python3 -m sglang.benchmark.offline_throughput steady-decode \
     --chunked-prefill-size 32768 --max-prefill-tokens 32768 \
     --mem-fraction-static "${MEM_FRACTION_STATIC:-0.81}" \
     --input-len "${INPUT_LEN:-131072}" --suffix-len "${SUFFIX_LEN:-4096}" \
-    --decode-batch-size-per-dp "$b" --warmup-steps 50 --measure-steps 60 \
+    --decode-batch-size-per-dp "$b" --bench-sync-decode-start \
+    --warmup-steps 50 --measure-steps 60 \
     --assumed-acceptance 0.75 \
     --moe-a2a-backend ascend_ops \
     --speculative-moe-a2a-backend ascend_ops \

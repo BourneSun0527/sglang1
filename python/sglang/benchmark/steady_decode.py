@@ -9,6 +9,72 @@ import time
 from pathlib import Path
 
 
+def _install_decode_start_gate(worker, target):
+    """Hold benchmark rows in the running batch until every DP can decode."""
+    import torch
+    import torch.distributed as dist
+
+    rank = worker.tp_group.rank_in_group  # steady-decode requires TP == attention DP
+    vote = torch.empty(1, dtype=torch.int32, device="cpu")
+    defer_prefill = worker._should_defer_prefill
+    update_running = worker.update_running_batch
+    mixed_chunk = worker.is_mixed_chunk
+    previous_progress = None
+    last_progress = time.monotonic()
+
+    def hold_decode(batch):
+        if any(req.rid.startswith("bench-") for req in batch.reqs):
+            # Keep the rows and their KV. The regular DP sync below the decode
+            # selection can still schedule an idle forward for a peer's prefill.
+            return None
+        return update_running(batch)
+
+    def check_ready(running_batch):
+        nonlocal previous_progress, last_progress
+        # This point runs on every rank after merging and filtering the last
+        # extend. Under overlap, wait for its first output to commit as well.
+        ready = sum(
+            1 for req in running_batch.reqs
+            if req.rid.startswith("bench-") and req.output_ids
+        )
+        waiting = len(worker.waiting_queue)
+        chunk = worker.chunked_req
+        progress = (ready, waiting, (chunk.rid, chunk.extend_end) if chunk else None)
+        now = time.monotonic()
+        if progress != previous_progress:
+            previous_progress, last_progress = progress, now
+        # Once queued, a batch that cannot fit must fail rather than wait for
+        # decode to free slots. Delayed submission on a peer is not a stall.
+        timeout = worker.server_args.watchdog_timeout
+        stalled = waiting > 0 and ready < target and 0 < timeout <= now - last_progress
+        if stalled:
+            print(
+                f"steady-decode DP{rank}: prefill stalled: ready={ready}/{target}, "
+                f"queued={waiting}, chunk={progress[2]}", flush=True,
+            )
+        least_ready = -1 if stalled else ready
+        if worker.tp_group.world_size > 1:
+            vote.fill_(least_ready)
+            dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=worker.tp_cpu_group)
+            least_ready = vote.item()
+        if least_ready < 0:
+            raise RuntimeError(
+                "Synchronized decode start stalled during prefill; "
+                "check the reported rank's request slots and KV capacity"
+            )
+        if least_ready == target:
+            del worker.update_running_batch, worker._should_defer_prefill
+            worker.is_mixed_chunk = mixed_chunk
+            if rank == 0:
+                print(f"steady-decode: all DP ranks ready at BS={target}; starting decode", flush=True)
+            return defer_prefill(running_batch)
+        return False
+
+    worker.is_mixed_chunk = False
+    worker.update_running_batch = hold_decode
+    worker._should_defer_prefill = check_ready
+
+
 def measured_scheduler(*args, **kwargs):
     """Install the observer inside benchmark worker processes only."""
     from sglang.srt.managers.scheduler import Scheduler, run_scheduler_process
@@ -98,21 +164,26 @@ def measured_scheduler(*args, **kwargs):
             print(f"steady-decode DP{rank}: target_bs={target}, decode_bs_counts={batch_histogram}, eligible={len(samples)}", flush=True)
 
     Scheduler._on_step_processed = observe
-    if os.environ.get("DSV41_BENCH_HOST_TIMING") == "1":
-        from sglang.benchmark.steady_decode_host_timing import HostTiming
-
+    sync_start = os.environ.get("DSV41_BENCH_SYNC_DECODE_START") == "1"
+    time_host = os.environ.get("DSV41_BENCH_HOST_TIMING") == "1"
+    if sync_start or time_host:
         event_loop = Scheduler.run_event_loop
 
-        def timed_event_loop(self):
+        def benchmark_event_loop(self):
             nonlocal host_timing, run_batch
             # Backend imports and hooks belong after rank/device init and graph capture.
-            host_timing = HostTiming(Scheduler, target, self.tree_cache)
-            run_batch = Scheduler.run_batch
+            if time_host:
+                from sglang.benchmark.steady_decode_host_timing import HostTiming
+
+                host_timing = HostTiming(Scheduler, target, self.tree_cache)
+                run_batch = Scheduler.run_batch
             if profile_steps:
                 Scheduler.run_batch = profile_batch
+            if sync_start:
+                _install_decode_start_gate(self, target)
             return event_loop(self)
 
-        Scheduler.run_event_loop = timed_event_loop
+        Scheduler.run_event_loop = benchmark_event_loop
     elif profile_steps:
         Scheduler.run_batch = profile_batch
     run_scheduler_process(*args, **kwargs)
@@ -159,6 +230,11 @@ async def workload(engine, args, dp, nextn, vocabulary):
         args.warmup_steps + args.measure_steps + args.bench_profile_steps
         + args.bench_extra_decode_steps
     ) * (1 + nextn)
+    if args.bench_sync_decode_start:
+        # Prefill emits one token, timing needs an initial timestamp, and the
+        # observer excludes the finishing step. Cover even zero extra steps.
+        full_steps = args.warmup_steps + args.measure_steps + 1 + args.bench_profile_steps
+        limit = max(limit, 1 + full_steps * (1 + nextn) + 1)
     sampling = dict(temperature=0, top_k=1, ignore_eos=True)
     if args.bench_sampling == "deepinfer":
         sampling.update(temperature=0.3, top_k=1024, top_p=0.95)
@@ -207,6 +283,10 @@ def main(argv=None):
     parser.add_argument("--suffix-len", type=int, default=4096)
     parser.add_argument("--warmup-steps", type=int, default=110)
     parser.add_argument("--measure-steps", type=int, default=60)
+    parser.add_argument(
+        "--bench-sync-decode-start", action="store_true",
+        help="Hold decode until every attention DP has completed prefill for its full batch.",
+    )
     parser.add_argument("--bench-profile-steps", type=int, default=0)
     parser.add_argument("--bench-profile-dp-rank", type=int, default=0)
     parser.add_argument(
@@ -259,6 +339,7 @@ def main(argv=None):
     (folder / f"launch-node-{cfg.node_rank}").touch(exist_ok=False)
     os.environ["DSV41_DECODE_RUN_DIR"] = str(folder)
     os.environ["DSV41_DECODE_BATCH"] = str(args.decode_batch_size_per_dp)
+    os.environ["DSV41_BENCH_SYNC_DECODE_START"] = "1" if args.bench_sync_decode_start else "0"
     os.environ["DSV41_BENCH_PROFILE_STEPS"] = str(args.bench_profile_steps)
     os.environ["DSV41_BENCH_PROFILE_RANK"] = str(args.bench_profile_dp_rank)
     os.environ["DSV41_BENCH_HOST_TIMING"] = "1" if args.bench_host_timing else "0"
@@ -289,6 +370,7 @@ def main(argv=None):
         data.update(input_len=args.input_len, suffix_len=args.suffix_len, dp=dp,
                     batch_per_dp=args.decode_batch_size_per_dp, nextn=nextn,
                     assumed_acceptance=args.assumed_acceptance, bench_sampling=args.bench_sampling,
+                    bench_sync_decode_start=args.bench_sync_decode_start,
                     bench_extra_decode_steps=args.bench_extra_decode_steps,
                     return_logprob=args.bench_return_logprob,
                     top_logprobs_num=args.bench_top_logprobs_num if args.bench_return_logprob else 0)
