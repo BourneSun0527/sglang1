@@ -3346,10 +3346,11 @@ class LowRatioCompressAscendBackendMixin:
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """A5 decode/verify attention through FlashMLA's paged decode API.
 
-        The window side reads the staged request-window buffer (already
-        physical workspace row indices); the compressed side reads the pool
-        through QLI's in-place physicalized indices. Both sides carry one
-        real length per query row.
+        The window side reads the request-window rows the layout's ``indices``
+        name: the persistent ring in place, or the staged workspace when the
+        pool had to stage. The compressed side reads the pool through QLI's
+        in-place physicalized indices. Both sides carry one real length per
+        query row.
         """
         from sglang.srt.hardware_backend.npu.attention.dsv41_flashmla_adapter import (
             dsv41_flashmla_decode,
@@ -4507,10 +4508,7 @@ class DeepseekV4AscendAttnBackend(
                 device=self.device,
                 graph_metadata=lambda: self.graph_metadata,
                 graph_tokens_per_req=self._dsv4_graph_tokens_per_req,
-                direct_ring=(
-                    self.use_dsv41_flashmla
-                    and envs.SGLANG_NPU_DSV41_DIRECT_SWA_RING.get()
-                ),
+                ring_supported=self.use_dsv41_flashmla,
             )
             if self.request_window is not None
             else None

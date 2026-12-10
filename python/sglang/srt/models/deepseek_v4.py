@@ -5189,6 +5189,25 @@ class DeepseekV4Model(nn.Module):
                 "decoder SWA bounded replay tail misses prompt-logprob rows"
             )
 
+    def _engram_hash_stream(self, forward_batch: ForwardBatch):
+        """The Engram offload side stream to hash on, or None to hash inline.
+
+        Decode/verify only: there the hash kernel has no main-stream consumer
+        before the first Engram layer (each layer joins the stream at its
+        gather), and its own writes — the in-kernel decode history commit —
+        are read only by the next step's hash on this same stream. The extend
+        paths commit history between hashes, so they must stay on the main
+        stream.
+        """
+        mode = forward_batch.forward_mode
+        if not (mode.is_decode() or mode.is_target_verify()):
+            return None
+        for engram_layer_id in self.engram_layout.layer_ids:
+            engram = self.layers[engram_layer_id].engram
+            if engram is not None:
+                return engram.prefetch_stream()
+        return None
+
     def _forward_layers_hc_pre_from_prev(
         self,
         positions: torch.Tensor,
@@ -5203,6 +5222,23 @@ class DeepseekV4Model(nn.Module):
         hash_ids = None
         cp_extend = (
             is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
+        )
+        # With the offload prefetch path enabled, decode/verify hashes the
+        # n-grams on the Engram side stream itself and chains every layer's
+        # gather behind it: the hash kernel (an AIV load that otherwise heads
+        # the decode graph) then also hides under the dense layers, and each
+        # layer's gather() joins through the recorded events. Extend keeps
+        # its hash on the main stream: the eager extend path orders hash
+        # kernels against history commits that are main-stream state.
+        hash_stream = (
+            self._engram_hash_stream(forward_batch)
+            if (
+                self.engram_hasher is not None
+                and not cp_extend
+                and not is_in_breakable_cuda_graph()
+                and envs.SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH.get()
+            )
+            else None
         )
         if self.engram_hasher is not None:
             if cp_extend:
@@ -5229,10 +5265,33 @@ class DeepseekV4Model(nn.Module):
             ):
                 hash_ids = self.engram_hasher.new_hash_ids(input_ids)
                 bcg_deepseek_v4_engram_hash_ids(self.engram_hasher, input_ids, hash_ids)
+            elif hash_stream is not None:
+                main = torch.npu.current_stream()
+                hash_stream.wait_stream(main)
+                with torch.npu.stream(hash_stream):
+                    hash_ids = self.engram_hasher(input_ids, forward_batch)
+                    hash_ready = hash_stream.record_event()
+                    # prefetch() sees the side stream as current and chains
+                    # each gather behind the hash without a second fork.
+                    fell_back = False
+                    for engram_layer_id in self.engram_layout.layer_ids:
+                        engram = self.layers[engram_layer_id].engram
+                        if engram is not None and not engram.prefetch(
+                            hash_ids[:, engram.layer_hash_index], forward_batch
+                        ):
+                            fell_back = True
+                    if fell_back:
+                        # A layer must gather inline on the main stream
+                        # (staged rows, frozen-buffer overflow, ...); that
+                        # gather reads hash_ids, which the hash kernel still
+                        # queued on the side stream owns. Join the hash
+                        # before layer 0 so the inline path cannot race it.
+                        main.wait_event(hash_ready)
             else:
                 hash_ids = self.engram_hasher(input_ids, forward_batch)
         if (
             hash_ids is not None
+            and hash_stream is None
             and envs.SGLANG_NPU_ENGRAM_OFFLOAD_PREFETCH.get()
             and not is_in_breakable_cuda_graph()
         ):

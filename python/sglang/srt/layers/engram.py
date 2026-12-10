@@ -1803,6 +1803,17 @@ class EngramEmbedding(nn.Module):
             return False
         return self._offload_backend.prefetch(indices)
 
+    def prefetch_stream(self) -> Optional["torch.npu.Stream"]:
+        """The stream the offload lookups prefetch on, when they do.
+
+        The model hashes the n-grams on the returned stream ahead of the
+        per-layer gathers (decode/verify only), so the hash kernel also
+        hides under the dense layers in front of the first Engram layer.
+        """
+        if self._offload_backend is None:
+            return None
+        return self._offload_backend.prefetch_stream()
+
     def _owned_rows(self, indices: torch.Tensor) -> torch.Tensor:
         """Rows of `indices` this rank's shard holds, zero for the rest."""
         if self.rows == 0:
@@ -2395,6 +2406,10 @@ class Engram(nn.Module):
     ) -> bool:
         """Start this layer's table lookup early (see EngramEmbedding.prefetch)."""
         return self.embed.prefetch(hash_ids, forward_batch)
+
+    def prefetch_stream(self) -> Optional["torch.npu.Stream"]:
+        """The offload side stream (see EngramEmbedding.prefetch_stream)."""
+        return self.embed.prefetch_stream()
 
     def embed_rows(
         self,
