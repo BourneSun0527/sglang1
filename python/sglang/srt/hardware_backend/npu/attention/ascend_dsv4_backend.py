@@ -1631,6 +1631,48 @@ class LowRatioCompressAscendBackendMixin:
     tail_source_kv_layer_id: Optional[int] = None
     request_window_controller = None
 
+    def project_low_ratio_source(self, layer, x, forward_batch):
+        """Share one C2 GEMM with the Index-Q head weights for this forward."""
+        if not (
+            decode_fast_path_enabled(envs.SGLANG_OPT_NPU_DSV41_PACKED_C2_SOURCE)
+            and is_npu_arch35()
+            and layer.compress_ratio == 2
+            and layer.compressor is not None
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            and not forward_batch.encoder_swa_replay
+            and layer.layer_id != self.tail_source_kv_layer_id
+            and getattr(self.forward_metadata, "dsv41_cp_kv_lens", None) is None
+        ):
+            return None
+        from sglang.srt.hardware_backend.npu.dsv4.dsv41_c2_source import (
+            project_packed_source,
+            report_source_dispatch,
+            supports_source_state,
+        )
+
+        state_pool = self.token_to_kv_pool._get_state_pool(layer.layer_id, False)
+        query_tokens = self._dsv41_query_row_count(forward_batch)
+        state_x = x if query_tokens is None else x[:query_tokens]
+        if not supports_source_state(state_x, self.forward_metadata, state_pool):
+            report_source_dispatch(
+                layer.layer_id,
+                False,
+                "unsupported state/metadata geometry: "
+                f"rows={state_x.shape[0]} "
+                f"window={getattr(self.forward_metadata, 'dsv4_max_input_capacity', None)}",
+            )
+            return None
+        projection = project_packed_source(layer, x)
+        report_source_dispatch(
+            layer.layer_id,
+            projection is not None,
+            "" if projection is not None else "packed weights or BF16 input unavailable",
+        )
+        return projection
+
     def forward_low_ratio_sources(
         self,
         *,
@@ -1642,6 +1684,7 @@ class LowRatioCompressAscendBackendMixin:
         run_compressor: bool = True,
         run_indexer: bool = True,
         index_q_b: Optional[torch.Tensor | PreparedIndexQ] = None,
+        source_projection=None,
     ) -> None:
         """Runs on every ratio 1/2 layer before its attention."""
         if forward_batch.forward_mode.is_idle():
@@ -1675,10 +1718,14 @@ class LowRatioCompressAscendBackendMixin:
             elif index_q_b is not None:
                 index_q_b = index_q_b[:query_tokens]
             positions = positions[:query_tokens]
+            if source_projection is not None:
+                source_projection = source_projection.first_rows(query_tokens)
         pos = positions
         latent = index_rope = None
         if run_compressor and layer.compressor is not None:
-            latent, index_rope = self._low_ratio_compress(layer, x, pos, forward_batch)
+            latent, index_rope = self._low_ratio_compress(
+                layer, x, pos, forward_batch, source_projection=source_projection
+            )
         if run_indexer and layer.indexer is not None:
             # latent may be None here: the index step checks it (a tail layer
             # whose compressor was skipped only scores against the stored K).
@@ -1761,7 +1808,9 @@ class LowRatioCompressAscendBackendMixin:
                 self._dsv41_index_k_store(layer, latent, index_rope)
         self.tail_source_kv_layer_id = layer.layer_id
 
-    def _low_ratio_compress(self, layer, x, pos, forward_batch):
+    def _low_ratio_compress(
+        self, layer, x, pos, forward_batch, *, source_projection=None
+    ):
         """Project, normalize and RoPE one ratio-1/2 compressed latent, then
         write it into the ratio's compressed pool. Returns the pre-RoPE latent
         and optional FP32 RoPE rows for the index step.
@@ -1800,20 +1849,28 @@ class LowRatioCompressAscendBackendMixin:
             # offset comes from start_pos. Second arg False: the attention
             # state pool, never the nested c4-indexer one.
             state_pool = pool._get_state_pool(layer.layer_id, False)
-            compress = (
-                _ds41_ops().compressor if is_npu_arch35() else _dsv41_a3_compressor
-            )
-            kv = compress(
-                x=x.view(-1, x.shape[-1]),
-                wkv=compressor.wkv.weight,
-                wgate=compressor.wgate.weight,
-                seqused=fm.seqused,
-                start_pos=fm.start_pos,
-                cmp_ratio=ratio,
-                cu_seqlens=fm.actual_seq_lengths_q_pa,
-                state_cache=state_pool.state_cache_3d,
-                state_block_table=fm.dsv4_cycle_state_block_table,
-            )
+            kv = None
+            if source_projection is not None:
+                from sglang.srt.hardware_backend.npu.dsv4.dsv41_c2_source import (
+                    compress_packed_source,
+                )
+
+                kv = compress_packed_source(source_projection, fm, state_pool)
+            if kv is None:
+                compress = (
+                    _ds41_ops().compressor if is_npu_arch35() else _dsv41_a3_compressor
+                )
+                kv = compress(
+                    x=x.view(-1, x.shape[-1]),
+                    wkv=compressor.wkv.weight,
+                    wgate=compressor.wgate.weight,
+                    seqused=fm.seqused,
+                    start_pos=fm.start_pos,
+                    cmp_ratio=ratio,
+                    cu_seqlens=fm.actual_seq_lengths_q_pa,
+                    state_cache=state_pool.state_cache_3d,
+                    state_block_table=fm.dsv4_cycle_state_block_table,
+                )
         if fused_prepare:
             from sglang.srt.hardware_backend.npu.dsv4.dsv41_kv_prepare import (
                 try_prepare_compressed_kv,
@@ -3658,6 +3715,18 @@ class LowRatioCompressAscendBackendMixin:
     def _dsv41_low_ratios(self) -> list:
         return [r for r in self._dsv4_unique_compress_ratios if r in (1, 2)]
 
+    def _dsv41_index_page_size(self, ratio: int) -> int:
+        """Metadata follows the allocated pool, including optional C1 page128."""
+        pool = self.token_to_kv_pool.index_pools.get(ratio)
+        if pool is not None:
+            return pool.page_size
+        # PP stages can carry global ratio metadata without a local source.
+        from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+            DSV41_INDEX_PAGE_SIZE,
+        )
+
+        return DSV41_INDEX_PAGE_SIZE
+
     def _dsv41_topk_source_for(self, layer_id: int, ratio: int) -> Optional[int]:
         """The last same-ratio index-source layer at or before ``layer_id``.
 
@@ -3952,18 +4021,16 @@ class LowRatioCompressAscendBackendMixin:
         # table read with page_size // ratio.
         block_tables = getattr(fm, "block_tables", None)
         setattr(fm, f"c{ratio}_page_table", block_tables)
-        # Indexer-K pool pages at DSV41_INDEX_PAGE_SIZE slots: expand the full
+        # Expand at the actual Index-K pool granularity, including C1 page128.
         # page table so full page p owns index pages [k*p, k*p + k),
-        # k = (page_size // ratio) // DSV41_INDEX_PAGE_SIZE. The index-K write
+        # k = (page_size // ratio) // index_page_size. The index-K write
         # path (cache_index = full_loc // ratio) depends on this mapping.
         index_page_table = None
         if block_tables is not None:
             from sglang.srt.layers.attention.dsv4.metadata import (
                 expand_index_page_table,
             )
-            from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
-                DSV41_INDEX_PAGE_SIZE,
-            )
+            index_page_size = self._dsv41_index_page_size(ratio)
 
             # The full extend and its late-layer tail read the same page table,
             # so one expansion serves both. The memo lives for a single
@@ -3981,7 +4048,7 @@ class LowRatioCompressAscendBackendMixin:
                     block_tables,
                     full_page_size=int(self.page_size),
                     compress_ratio=ratio,
-                    index_page_size=DSV41_INDEX_PAGE_SIZE,
+                    index_page_size=index_page_size,
                 )
                 if memo is not None:
                     memo[memo_key] = index_page_table
@@ -4242,10 +4309,6 @@ class LowRatioCompressAscendBackendMixin:
         from sglang.srt.layers.attention.dsv4.metadata import (
             expand_index_page_table,
         )
-        from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
-            DSV41_INDEX_PAGE_SIZE,
-        )
-
         for ratio in self._dsv41_low_ratios():
             dst = getattr(fm, f"c{ratio}_index_page_table", None)
             if dst is None:
@@ -4255,7 +4318,7 @@ class LowRatioCompressAscendBackendMixin:
                     block_tables,
                     full_page_size=int(self.page_size),
                     compress_ratio=ratio,
-                    index_page_size=DSV41_INDEX_PAGE_SIZE,
+                    index_page_size=self._dsv41_index_page_size(ratio),
                 )
             )
 
@@ -5210,17 +5273,14 @@ class DeepseekV4AscendAttnBackend(
         # row-sliced into each bucket's metadata and rewritten in place by the
         # replay refresh -- the same lifecycle as the page tables above.
         if self._dsv4_has_low_ratio:
-            from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
-                DSV41_INDEX_PAGE_SIZE,
-            )
-
             for ratio in self._dsv41_low_ratios():
+                index_page_size = self._dsv41_index_page_size(ratio)
                 slots_per_page = self.page_size // ratio
-                assert slots_per_page % DSV41_INDEX_PAGE_SIZE == 0, (
-                    f"ratio-{ratio} index pages of {DSV41_INDEX_PAGE_SIZE} slots do "
+                assert slots_per_page % index_page_size == 0, (
+                    f"ratio-{ratio} index pages of {index_page_size} slots do "
                     f"not tile a FULL page of {slots_per_page} slots"
                 )
-                blocks_per_page = slots_per_page // DSV41_INDEX_PAGE_SIZE
+                blocks_per_page = slots_per_page // index_page_size
                 self.graph_metadata[f"dsv41_index_page_table_c{ratio}"] = torch.full(
                     (max_bs, max_pages * blocks_per_page),
                     -1,

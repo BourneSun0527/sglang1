@@ -177,7 +177,7 @@ def _low_ratio_backend(*, ratios=(1, 2), window=128):
     backend.graph_metadata = {}
     # The real pool exposes qk_nope/qk_rope head dims but no ``head_dim``; keep
     # the stub bare so a regression to ``pool.head_dim`` fails here.
-    backend.token_to_kv_pool = SimpleNamespace()
+    backend.token_to_kv_pool = SimpleNamespace(index_pools={})
     return backend
 
 
@@ -186,7 +186,9 @@ def _seed_graph_index_page_tables(backend, *, bs, cols):
     per low ratio, sized (bs, cols * blocks_per_page); ``_init_dsv41_graph_metadata``
     binds each bucket's metadata to its ``[:bs]`` row slice."""
     for ratio in backend._dsv41_low_ratios():
-        blocks_per_page = (backend.page_size // ratio) // DSV41_INDEX_PAGE_SIZE
+        blocks_per_page = (backend.page_size // ratio) // backend._dsv41_index_page_size(
+            ratio
+        )
         backend.graph_metadata[f"dsv41_index_page_table_c{ratio}"] = torch.full(
             (bs, cols * blocks_per_page), -1, dtype=torch.int32
         )

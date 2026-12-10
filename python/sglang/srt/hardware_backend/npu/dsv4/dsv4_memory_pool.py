@@ -929,6 +929,14 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                     from sglang.srt.hardware_backend.npu.dsv4.dsv41_c2_mqa import c2_mqa_ops
 
                     packed_pages = c2_mqa_ops() is not None
+            if (
+                packed_pages
+                and use_c1
+                and envs.SGLANG_OPT_NPU_DSV41_C1_PAGE128.get()
+                and (global_page_size or self.page_size) % 128 == 0
+            ):
+                page_size = 128
+                logger.info("DSV41 C1 packed Index-K page size: 128 tokens")
             pool = DSV41NPUIndexerPool(
                 size,
                 page_size,

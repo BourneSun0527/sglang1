@@ -65,6 +65,7 @@ def _fused_norm_rope_cast_store_kvcache_kernel(
     input_head_burst: bool = True,
     round_rope_coefficients: bool = False,
     native_mx_ceil: bool = False,
+    attn_q_stride: int = 0,
 ):
     """Fuse row transforms with independent RSTD and consumer batch sizes."""
     _VL_B16 = 128
@@ -157,10 +158,22 @@ def _fused_norm_rope_cast_store_kvcache_kernel(
     rstd_impl = make_rstd_impl(head_dim, norm_eps) if do_norm else None
     num_batches = T.ceildiv(rows, heads_per_simd)
 
+    # Split DSA maps one Index Q head to two untransformed D512 heads.
+    # A whole tile fits within one token and has no partial final group.
+    copy_attn_q = attn_q_stride > 0
+    attn_chunk = 1024 if copy_attn_q else 1
+    attn_shape = (rows // num_heads, num_heads, attn_chunk)
+    attn_strides = (attn_q_stride or num_heads * attn_chunk, attn_chunk, 1)
+    if copy_attn_q:
+        assert num_heads == 32 and head_dim == 128 and num_heads % heads_per_simd == 0
+        assert return_quant and is_fp4 and not store_cache and not do_norm
+
     # Each chunk reserves a 32-byte block; only its group maxima are valid.
     scale_slots = head_dim // _VL_B16 * 8
     scale_buffer_size = (heads_per_simd * scale_slots + 63) // 64 * 64
     versioned_bytes = heads_per_simd * head_dim * 2
+    if copy_attn_q:
+        versioned_bytes += heads_per_simd * attn_chunk * 2
     if return_bf16:
         versioned_bytes += heads_per_simd * head_dim * 2
     if do_rope:
@@ -319,6 +332,8 @@ def _fused_norm_rope_cast_store_kvcache_kernel(
         out_sf: T.Tensor((rows, num_scales if do_cast else 1), sf_dtype),
         kv_cache: T.StridedTensor((num_blocks, block_size, payload_bytes), cache_strides, T.uint8),
         slot_mapping: T.Tensor((rows // num_heads,), T.int32),
+        attn_q: T.StridedTensor(attn_shape, attn_strides, T.bfloat16),
+        out_attn_q: T.Tensor(attn_shape, T.bfloat16),
     ):
         if store_cache and not merged_store:
             # T.view preserves the full logical byte count. Address the data
@@ -334,6 +349,9 @@ def _fused_norm_rope_cast_store_kvcache_kernel(
             weight_ub = T.alloc_shared((head_dim,), T.bfloat16)
             cossin_ub = T.alloc_shared((cossin_rows if do_rope else 1, rotary_dim if do_rope else 1), T.float32)
             versions = {x_ub: num_stages, weight_ub: 1, cossin_ub: num_stages if do_rope else 1}
+            if copy_attn_q:
+                attn_ub = T.alloc_shared((heads_per_simd, attn_chunk), T.bfloat16)
+                versions[attn_ub] = num_stages
             if return_bf16:
                 y_ub = T.alloc_shared((heads_per_simd, head_dim), T.bfloat16)
                 versions[y_ub] = num_stages
@@ -379,6 +397,10 @@ def _fused_norm_rope_cast_store_kvcache_kernel(
                             if slots_ub[h] != -1:
                                 tile_has_valid_slot = 1
                 if not cache_only_earlyout or tile_has_valid_slot != 0:
+                    if copy_attn_q:
+                        q_token = batch_start // num_heads
+                        q_head = batch_start % num_heads
+                        T.copy(attn_q[q_token, q_head : q_head + heads_per_simd, :], attn_ub, l2_cache_ctrl="NOTALLOC_KEEP")
                     if input_is_flat:
                         T.copy(x[batch_start : batch_start + act_rows, :], x_ub[0:act_rows, :], l2_cache_ctrl="NOTALLOC_KEEP")
                     elif input_head_burst and num_heads % heads_per_simd == 0:
@@ -601,6 +623,8 @@ def _fused_norm_rope_cast_store_kvcache_kernel(
                                             extent=sf_storage,
                                         )
 
+                    if copy_attn_q:
+                        T.copy(attn_ub, out_attn_q[q_token, q_head : q_head + heads_per_simd, :])
                     if return_bf16:
                         T.copy(y_ub[0:act_rows, :], out_bf16[batch_start : batch_start + act_rows, :])
                     if return_quant:
@@ -770,6 +794,8 @@ def fused_norm_rope_cast_store_kvcache_tl(num_heads: int, head_dim: int, **kwarg
         out_sf: torch.Tensor | None,
         kv_cache: torch.Tensor | None,
         slot_mapping: torch.Tensor | None,
+        attn_q: torch.Tensor | None = None,
+        out_attn_q: torch.Tensor | None = None,
     ) -> None:
         # Branch metadata-only handling preserves padded and broadcast inputs.
         if x.ndim == 2:
@@ -793,6 +819,14 @@ def fused_norm_rope_cast_store_kvcache_tl(num_heads: int, head_dim: int, **kwarg
             assert kv_cache is not None and kv_cache.dtype == torch.uint8 and kv_cache.ndim == 3
             assert kv_cache.shape[1:] == (block_size, cache_layout.bytes_per_token)
             assert kv_cache.device == x.device and kv_cache.stride(-1) == 1
+        assert (attn_q is None) == (out_attn_q is None)
+        if attn_q is not None:
+            assert (num_heads, head_dim) == (32, 128) and x.shape == (rows // num_heads, 32, 128)
+            assert attn_q.shape == out_attn_q.shape == (rows // num_heads, 32, 1024)
+            assert attn_q.dtype == out_attn_q.dtype == x.dtype == torch.bfloat16
+            assert attn_q.device == out_attn_q.device == x.device
+            assert attn_q.stride()[1:] == (1024, 1) and attn_q.stride(0) >= 32768
+            assert out_attn_q.is_contiguous()
         if not do_cast:
             heads_per_simd, pipeline_stages = (1, 3) if rows <= 64 else (8, 4)
         elif rows < 512:
@@ -821,6 +855,9 @@ def fused_norm_rope_cast_store_kvcache_tl(num_heads: int, head_dim: int, **kwarg
             heads_per_simd = 16 if bf16_stage == "cast_back" and rows >= 2048 else 8
             pipeline_stages = 3 if not is_fp4 and bf16_stage == "norm" else 2
         # Keep every tile within an integral number of tokens/heads, including H12.
+        if attn_q is not None:
+            # Bound each version of the copy buffer to 8 KiB even for large buckets.
+            heads_per_simd = min(heads_per_simd, 4)
         while num_heads % heads_per_simd != 0 and heads_per_simd % num_heads != 0:
             heads_per_simd //= 2
         post_rows = min(heads_per_simd, 4 if head_dim == 128 else 2) if common_kwargs["do_norm"] and not do_cast else 1
@@ -839,11 +876,12 @@ def fused_norm_rope_cast_store_kvcache_tl(num_heads: int, head_dim: int, **kwarg
             retain_input=retain_input,
             input_is_flat=input_is_flat,
             input_head_burst=input_head_burst,
+            attn_q_stride=attn_q.stride(0) if attn_q is not None else 0,
         )
         if out_quant is not None and out_quant.ndim == 3:
             out_quant = out_quant.view(-1, out_quant.shape[-1])
         if out_sf is not None and out_sf.ndim == 3:
             out_sf = out_sf.view(-1, out_sf.shape[-1])
-        kernel(kernel_x, weight, positions, cossin, out2, out_quant, out_sf, kv_cache, slot_mapping)
+        kernel(kernel_x, weight, positions, cossin, out2, out_quant, out_sf, kv_cache, slot_mapping, attn_q, out_attn_q)
 
     return _launch

@@ -1987,6 +1987,12 @@ class MQALayer(MqaAttentionBase):
         self._v41f_qb_w = None
         self._v41f_cos_sin = None
         self._v41f_index_q_dim = 0
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.dsv4.dsv41_c2_source import (
+                invalidate_packed_source_weights,
+            )
+
+            invalidate_packed_source_weights(self)
         if not _is_npu or not self.is_dsv41:
             return
         self._use_split_dsa = (
@@ -2105,9 +2111,25 @@ class MQALayer(MqaAttentionBase):
         if self._use_split_dsa:
             # DeepGEMM consumes the BF16 head projection directly. Folding the
             # power-of-two attention scale avoids a scalar multiply per replay.
-            self._dsa_head_weight = (
+            head_weight = (
                 self.indexer.weights_proj.weight.detach() * self.indexer.head_weight_scale
             ).contiguous()
+            previous = getattr(self, "_dsa_head_weight", None)
+            if (
+                previous is not None
+                and previous.shape == head_weight.shape
+                and previous.dtype == head_weight.dtype
+                and previous.device == head_weight.device
+            ):
+                previous.copy_(head_weight)
+            else:
+                self._dsa_head_weight = head_weight
+            if envs.SGLANG_OPT_NPU_DSV41_PACKED_C2_SOURCE.get():
+                from sglang.srt.hardware_backend.npu.dsv4.dsv41_c2_source import (
+                    prepare_packed_source_weights,
+                )
+
+                prepare_packed_source_weights(self)
         self.attn_mqa._v41f_fused_flashmla = fused_flashmla
         self.attn_mqa._v41f_cos_sin = self._v41f_cos_sin
         self.attn_mqa._v41f_n_wv_group = self.n_local_groups
@@ -2169,12 +2191,11 @@ class MQALayer(MqaAttentionBase):
                 use_tma_aligned_col_major_sf=True,
             )
         else:
-            x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(
-                x, dst_type=torch.float8_e4m3fn, scale_alg=fallback_scale_alg()
+            from sglang.srt.hardware_backend.npu.dsv4.gemm import (
+                quantize_for_deepgemm,
             )
-            x_sf = x_scale.contiguous().view(torch.int16).squeeze(-1)
-            # The kernel wants the activation SF MN-major (stride(0) == 1).
-            x_sf = x_sf.permute(1, 0).contiguous().permute(1, 0)
+
+            x_fp8, x_sf = quantize_for_deepgemm(x, scale_alg=fallback_scale_alg())
         pool = get_token_to_kv_pool()
         cache = pool.get_swa_buffer(self.layer_id).view(torch.uint8)
         slots = attn_backend.get_swa_out_cache_loc(forward_batch)
@@ -2186,11 +2207,25 @@ class MQALayer(MqaAttentionBase):
         fused_flashmla = getattr(self.attn_mqa, "_v41f_fused_flashmla_call", False)
         if fused_flashmla:
             self.attn_mqa._v41f_positions = positions_i32
+        source_projection = None
         if self._use_split_dsa:
             from sglang.srt.hardware_backend.npu.dsv4.dsv41_dsa_projection import split_dsa_projection
 
+            project_source = getattr(attn_backend, "project_low_ratio_source", None)
+            if project_source is not None:
+                source_projection = project_source(self, x, forward_batch)
             q, index_q_b = split_dsa_projection(
-                self, x, (x_fp8, x_sf), positions_i32, slots_i32, cache
+                self,
+                x,
+                (x_fp8, x_sf),
+                positions_i32,
+                slots_i32,
+                cache,
+                head_weights=(
+                    None
+                    if source_projection is None
+                    else source_projection.head_weights.to(torch.bfloat16)
+                ),
             )
         else:
             q_dim = self.n_local_heads * self.head_dim
@@ -2254,6 +2289,7 @@ class MQALayer(MqaAttentionBase):
                 positions=positions,
                 forward_batch=forward_batch,
                 index_q_b=index_q_b,
+                source_projection=source_projection,
             )
         elif self.compressor is not None:
             attn_backend.forward_core_compressor(

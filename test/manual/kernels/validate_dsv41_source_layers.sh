@@ -13,9 +13,15 @@ export PYTHONPATH="${repo_root}/python${PYTHONPATH:+:${PYTHONPATH}}"
 python_bin=${PYTHON:-python}
 
 "${python_bin}" -m pytest -q \
+  "${repo_root}/test/registered/npu/basic_function/speculative_inference/test_npu_dsv41_source_dispatch.py" \
+  "${repo_root}/test/registered/npu/basic_function/speculative_inference/test_npu_dsv41_index_page128.py" \
+  "${repo_root}/test/registered/npu/basic_function/speculative_inference/test_npu_dsv41_c1_mqa.py" \
   "${repo_root}/test/registered/npu/basic_function/speculative_inference/test_npu_dsv41_c2_mqa.py" \
   "${repo_root}/test/registered/npu/basic_function/speculative_inference/test_npu_dsv41_candidate_block_max.py"
 "${python_bin}" "${repo_root}/test/manual/kernels/check_dsv41_kv_prepare.py"
+"${python_bin}" "${repo_root}/test/manual/kernels/check_dsv41_c2_source.py"
+"${python_bin}" "${repo_root}/test/manual/kernels/check_dsv41_q_output.py"
+"${python_bin}" "${repo_root}/test/manual/kernels/check_dsv41_mxfp8_quant.py"
 "${python_bin}" "${repo_root}/test/manual/kernels/bench_dsv41_dense_mqa_rows.py"
 
 if [[ $# == 2 ]]; then

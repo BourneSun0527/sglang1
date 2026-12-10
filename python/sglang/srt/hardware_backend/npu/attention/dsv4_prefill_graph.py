@@ -641,16 +641,13 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
                 swa_cols = max(swa_cols, self.window_layout.group_pages_max)
             self.swa_page_table = torch.zeros((max_reqs, swa_cols), **int32)
 
-        from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
-            DSV41_INDEX_PAGE_SIZE,
-        )
-
         for ratio in self.ratios:
-            stride = (page_size // ratio) // DSV41_INDEX_PAGE_SIZE
-            if stride < 1 or (page_size // ratio) % DSV41_INDEX_PAGE_SIZE:
+            index_page_size = backend._dsv41_index_page_size(ratio)
+            stride = (page_size // ratio) // index_page_size
+            if stride < 1 or (page_size // ratio) % index_page_size:
                 raise RuntimeError(
                     "DSV4.1 index page expansion needs page_size // ratio to be "
-                    f"a positive multiple of {DSV41_INDEX_PAGE_SIZE}; got "
+                    f"a positive multiple of {index_page_size}; got "
                     f"page_size={page_size} ratio={ratio}"
                 )
             self.index_page_tables[ratio] = torch.zeros(
@@ -835,10 +832,6 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         from sglang.srt.layers.attention.dsv4.metadata import (
             expand_index_page_table,
         )
-        from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
-            DSV41_INDEX_PAGE_SIZE,
-        )
-
         for ratio, dst in self.index_page_tables.items():
             expanded = (
                 getattr(live, f"c{ratio}_index_page_table", None)
@@ -852,7 +845,7 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
                     self.full_block_table,
                     full_page_size=int(backend.page_size),
                     compress_ratio=ratio,
-                    index_page_size=DSV41_INDEX_PAGE_SIZE,
+                    index_page_size=backend._dsv41_index_page_size(ratio),
                 )
             _copy_table(dst, expanded, f"c{ratio}_index_page_table")
 

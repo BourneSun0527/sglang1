@@ -1,6 +1,7 @@
 """DSV4.1-Flash projection selection and load-time DeepGEMM weight preparation."""
 
 import logging
+from functools import cache
 from typing import Literal
 
 import torch
@@ -99,7 +100,60 @@ def prepare_fp8_projection(layer, *, input_size: int, output_size: int):
     return weight.contiguous(), packed
 
 
-def apply_fp8_projection(layer, x):
+@cache
+def _packed_quant_kernel():
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    if not is_npu_arch35():
+        return None
+    try:
+        from sglang.kernels.ops.quantization.npu_mxfp8_quant import (
+            npu_mxfp8_quant,
+        )
+    except ImportError:
+        logger.warning("Ascend TileLang MXFP8 quantization unavailable, using CANN")
+        return None
+    return npu_mxfp8_quant
+
+
+def can_fuse_mxfp8_quant(x: torch.Tensor, scale_alg=None) -> bool:
+    return (
+        envs.SGLANG_OPT_NPU_DSV41_FUSED_MXFP8_QUANT.get()
+        and scale_alg in (None, 0)
+        and x.ndim == 2
+        and x.dtype == torch.bfloat16
+        and x.numel() > 0
+        and x.shape[1] % 256 == 0
+        and x.is_contiguous()
+        and x.device.type == "npu"
+        and _packed_quant_kernel() is not None
+    )
+
+
+def _mn_major_scale(scale, rows):
+    if scale.dtype != torch.int16:
+        scale = scale.contiguous().view(torch.int16).flatten(1)
+    if scale.stride(0) == 1:
+        return scale
+    # For M=1 contiguous() is a no-op even after transposing. Canonicalize
+    # the singleton stride so DeepGEMM recognizes the packed layout directly.
+    if rows == 1:
+        return scale.flatten().unsqueeze(1).T
+    return scale.T.contiguous().T
+
+
+def quantize_for_deepgemm(x: torch.Tensor, scale_alg=None, *, allow_fused: bool = True):
+    """Quantize [M,K] to E4M3FN values and MN-major [M,K/64] int16 scales."""
+    if allow_fused and can_fuse_mxfp8_quant(x, scale_alg):
+        return _packed_quant_kernel()(x)
+    kwargs = {} if scale_alg is None else {"scale_alg": scale_alg}
+    qx, scale = torch.ops.npu.npu_dynamic_mx_quant(
+        x.contiguous(), dst_type=torch.float8_e4m3fn, **kwargs
+    )
+    return qx, _mn_major_scale(scale, qx.shape[0])
+
+
+def apply_fp8_projection(layer, x, *, fuse_activation_quant: bool = False):
     """Use prepared FP8 weights; preserve the ordinary linear API otherwise."""
     weight = getattr(layer, "_npu_deepgemm_weight", None)
     if weight is None:
@@ -114,22 +168,16 @@ def apply_fp8_projection(layer, x):
                 qx.new_empty((*shape[:-1], weight[0].shape[0]), dtype=torch.bfloat16),
                 None,
             )
+        scale = _mn_major_scale(scale, qx.shape[0])
     else:
         if x.dtype != torch.bfloat16:
             return layer(x)
         shape = x.shape
         if not x.numel():
             return x.new_empty((*shape[:-1], weight[0].shape[0])), None
-        # Retain CANN's existing dynamic quantization algorithm. Only GEMM and
-        # its scale layout change; no extra rounding of the activation is added.
-        qx, scale = torch.ops.npu.npu_dynamic_mx_quant(
-            x.reshape(-1, shape[-1]).contiguous(), dst_type=torch.float8_e4m3fn
+        qx, scale = quantize_for_deepgemm(
+            x.reshape(-1, shape[-1]), allow_fused=fuse_activation_quant
         )
-    if scale.dtype != torch.int16:
-        scale = scale.contiguous().view(torch.int16).reshape(qx.shape[0], -1)
-    # DeepGEMM consumes paired exponent words in MN-major layout.
-    if scale.stride(0) != 1:
-        scale = scale.T.contiguous().T
     result = npu_fp8_gemm((qx, scale), weight)
     return result.reshape(*shape[:-1], result.shape[-1]), None
 

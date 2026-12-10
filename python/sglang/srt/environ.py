@@ -2359,6 +2359,15 @@ class Envs:
     # Source-layer A/B paths: resolve before NPU graph capture.
     SGLANG_OPT_NPU_DSV41_DENSE_MQA_PARALLEL_ROWS = EnvBool(False)
     SGLANG_OPT_NPU_DSV41_FUSED_KV_PREPARE = EnvBool(False)
+    # Pack C2 gate/KV/head projections once at load time; consume cycle state
+    # from the existing Decode/Verify metadata without per-layer expansion.
+    SGLANG_OPT_NPU_DSV41_PACKED_C2_SOURCE = EnvBool(False)
+    # Materialize the contiguous attention Q while packing Index Q.
+    SGLANG_OPT_NPU_DSV41_FUSED_Q_OUTPUT = EnvBool(False)
+    # Emit DeepGEMM's MN-major paired exponent scales during activation quant.
+    SGLANG_OPT_NPU_DSV41_FUSED_MXFP8_QUANT = EnvBool(False)
+    # Match the reference C1 packed index-page geometry; C2 stays unchanged.
+    SGLANG_OPT_NPU_DSV41_C1_PAGE128 = EnvBool(False)
     SGLANG_NPU_DSV41_DSA_KV_SIDE_STREAM = EnvBool(True)
     SGLANG_NPU_DSV41_FUSED_COMPRESSED_INDEX_ROPE = EnvBool(True)
     SGLANG_NPU_DSV41_DECODE_FUSED_PREMIX = EnvBool(True)

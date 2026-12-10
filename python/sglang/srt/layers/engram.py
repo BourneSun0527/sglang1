@@ -2359,7 +2359,7 @@ class Engram(nn.Module):
     def project_wkv(self, rows: torch.Tensor) -> torch.Tensor:
         from sglang.srt.hardware_backend.npu.dsv4.gemm import apply_fp8_projection
 
-        return apply_fp8_projection(self.wkv, rows)[0]
+        return apply_fp8_projection(self.wkv, rows, fuse_activation_quant=True)[0]
 
     def fused_gate_weight(self) -> torch.Tensor:
         """``q_weight * k_weight`` in fp32, computed once after weight load.

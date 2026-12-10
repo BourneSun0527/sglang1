@@ -172,8 +172,16 @@ register_kernel(
     )
 )
 
-# act_quant also has a TileLang implementation (act_quant_tilelang, used on HIP);
-# KernelBackend has no TileLang provenance, so only the Triton one is inventoried.
+register_kernel(
+    KernelSpec(
+        op="quantization.npu_mxfp8_quant",
+        backend=KernelBackend.TILELANG,
+        target="sglang.kernels.ops.quantization.npu_mxfp8_quant:npu_mxfp8_quant",
+        capabilities=frozenset({CapabilityRequirement.NPU}),
+    )
+)
+
+# The HIP-specific act_quant_tilelang is dispatched separately by its caller.
 register_kernel(
     KernelSpec(
         op="quantization.act_quant",

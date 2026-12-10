@@ -10,6 +10,7 @@ from sglang.srt.hardware_backend.npu.dsv4.decode_diagnostics import (
     decode_fast_path_enabled,
 )
 
+
 class PreparedIndexQ(NamedTuple):
     """FP4 query bytes, paired E8M0 scales and BF16 head weights."""
 
@@ -58,14 +59,23 @@ def _transform(heads, width, rotary_dim, eps, store, block_size, positions_dtype
     )
 
 
-def split_dsa_projection(layer, x, x_mx, positions, slots, cache):
+def split_dsa_projection(layer, x, x_mx, positions, slots, cache, *, head_weights=None):
+    indexer = layer.indexer
+    rows, heads, width = x.size(0), indexer.n_heads, indexer.index_head_dim
+    weights = x.new_empty((rows, heads)) if head_weights is None else head_weights
+    if weights.shape != (rows, heads) or weights.dtype != torch.bfloat16:
+        raise ValueError("DSA head weights must be BF16 with one row per query")
+    q_width = layer.n_local_heads * layer.head_dim
+    if not rows:
+        qb = x.new_empty((0, q_width + heads * width))
+        q, packed, scales = _pack_dsa_q(layer, qb, positions, fuse_output=False)
+        return q, PreparedIndexQ(packed, scales, weights)
+
     import deep_gemm
     from tile_kernels.quant import norm_forward_and_per_token_cast
 
-    indexer = layer.indexer
-    rows, heads, width = x.size(0), indexer.n_heads, indexer.index_head_dim
-    weights = x.new_empty((rows, heads))
-    deep_gemm.bf16_gemm_nt(x, layer._dsa_head_weight, weights)
+    if head_weights is None:
+        deep_gemm.bf16_gemm_nt(x, layer._dsa_head_weight, weights)
     qkv = x.new_empty((rows, layer.q_lora_rank + layer.head_dim))
     deep_gemm.fp8_gemm_nt(x_mx, layer._v41f_qkv_w, qkv, recipe=(1, 1, 32))
     qa, kv = qkv.split((layer.q_lora_rank, layer.head_dim), dim=-1)
@@ -118,7 +128,6 @@ def split_dsa_projection(layer, x, x_mx, positions, slots, cache):
         use_packed_ue8m0=True,
         use_tma_aligned_col_major_sf=True,
     )
-    q_width = layer.n_local_heads * layer.head_dim
     qb = x.new_empty((rows, q_width + heads * width))
     deep_gemm.fp8_gemm_nt(activation, layer._v41f_qb_w, qb, recipe=(1, 1, 32))
     # Join before the vector-heavy Index Q packing. This keeps the measured
@@ -126,21 +135,55 @@ def split_dsa_projection(layer, x, x_mx, positions, slots, cache):
     if overlap:
         current.wait_stream(side)
 
+    q, packed, scales = _pack_dsa_q(
+        layer,
+        qb,
+        positions,
+        fuse_output=decode_fast_path_enabled(envs.SGLANG_OPT_NPU_DSV41_FUSED_Q_OUTPUT),
+    )
+    return q, PreparedIndexQ(packed, scales, weights)
+
+
+def _pack_dsa_q(layer, qb, positions, *, fuse_output):
+    """Pack the Index Q tail and return dense BF16 Q for FlashMLA."""
+    indexer = layer.indexer
+    rows, heads, width = qb.shape[0], indexer.n_heads, indexer.index_head_dim
+    q_width = layer.n_local_heads * layer.head_dim
+    q_shape = (rows, layer.n_local_heads, layer.head_dim)
+    packed = qb.new_empty((rows, heads, width // 2), dtype=torch.uint8)
+    scales = qb.new_empty((rows, heads, width // 64, 2), dtype=torch.uint8)
+    if not rows:
+        return qb.new_empty(q_shape), packed, scales
+
     attn_q, index_q = qb.split((q_width, heads * width), dim=-1)
-    packed = x.new_empty((rows, heads, width // 2), dtype=torch.uint8)
-    scales = x.new_empty((rows, heads, width // 32), dtype=torch.uint8)
+    fuse_output = (
+        fuse_output
+        and (layer.n_local_heads, layer.head_dim, heads, width, indexer.rope_head_dim)
+        == (64, 512, 32, 128, 64)
+        and qb.dtype == torch.bfloat16
+        and qb.stride(-1) == 1
+        and qb.stride(0) >= qb.size(1)
+    )
+    # Each Index Q head owns two raw attention heads. Keep both input views
+    # on the same strided GEMM buffer, with a separate dense FlashMLA output.
+    q = qb.new_empty(q_shape) if fuse_output else None
+    chunk_shape = (rows, heads, q_width // heads)
+    pos_type = "int32" if positions.dtype == torch.int32 else "int64"
     pack = _transform(heads, width, indexer.rope_head_dim, 0.0, False, 1, pos_type)
     pack(
         x=index_q.view(rows, heads, width),
         weight=None,
         positions=positions,
-        cossin=table,
+        cossin=layer._v41f_cos_sin,
         sin=None,
         out_bf16=None,
         out_quant=packed.view(torch.int8),
-        out_sf=scales,
+        out_sf=scales.view(rows, heads, width // 32),
         kv_cache=None,
         slot_mapping=None,
+        attn_q=attn_q.view(chunk_shape) if fuse_output else None,
+        out_attn_q=q.view(chunk_shape) if fuse_output else None,
     )
-    q = attn_q.contiguous().view(rows, layer.n_local_heads, layer.head_dim)
-    return q, PreparedIndexQ(packed, scales.view(rows, heads, 2, 2), weights)
+    if not fuse_output:
+        q = attn_q.contiguous().view(q_shape)
+    return q, packed, scales
